@@ -345,6 +345,23 @@ public class DivaFileTests
     }
 }
 
+public class TextTableTests
+{
+    [Fact]
+    public void TablesWithALongCommentHeaderAreText()
+    {
+        var header = string.Concat(Enumerable.Repeat("#---------------------------------------------\n# comment\n", 40));
+        var bytes = System.Text.Encoding.UTF8.GetBytes("\uFEFF" + header + "module.0.chara=MIKU\nmodule.data_list.length=1\n");
+        Assert.True(TextTable.LooksLikeText(bytes));
+        var table = TextTable.Parse(bytes);
+        Assert.Equal("MIKU", table.Get("module.0.chara"));
+        Assert.Equal(1, table.GetInt("module.data_list.length"));
+
+        Assert.False(TextTable.LooksLikeText(System.Text.Encoding.UTF8.GetBytes(header)));
+        Assert.False(TextTable.LooksLikeText(new byte[] { 0x46, 0x41, 0, 0, 0x3D }));
+    }
+}
+
 public class SettingsTests
 {
     [Fact]

@@ -467,19 +467,33 @@ public sealed class TextTable
 
     public IReadOnlyDictionary<string, string> Values => mValues;
 
+    /// <summary>
+    /// True for a "key=value" text table. Stock tables may open with a long "#----" comment
+    /// header, so the whole file is searched for a key line, not just its start.
+    /// </summary>
     public static bool LooksLikeText(byte[] bytes)
     {
-        int sample = Math.Min(bytes.Length, 512);
-        int equals = 0;
+        int sample = Math.Min(bytes.Length, 4096);
         for (int i = 0; i < sample; i++)
         {
             if (bytes[i] == 0)
                 return false;
-            if (bytes[i] == '=')
-                equals++;
         }
 
-        return equals > 0;
+        int lineStart = 0;
+        for (int i = 0; i <= bytes.Length; i++)
+        {
+            if (i < bytes.Length && bytes[i] != '\n')
+                continue;
+            int start = lineStart;
+            while (start < i && (bytes[start] == ' ' || bytes[start] == '\t' || bytes[start] == 0xEF || bytes[start] == 0xBB || bytes[start] == 0xBF))
+                start++;
+            if (start < i && bytes[start] != '#' && Array.IndexOf(bytes, (byte)'=', start, i - start) > start)
+                return true;
+            lineStart = i + 1;
+        }
+
+        return false;
     }
 
     public static TextTable Parse(byte[] bytes) => Parse(Encoding.UTF8.GetString(bytes));
@@ -489,7 +503,7 @@ public sealed class TextTable
         var table = new TextTable();
         foreach (string raw in text.Split('\n'))
         {
-            string line = raw.TrimEnd('\r');
+            string line = raw.TrimEnd('\r').TrimStart('\uFEFF');
             if (line.Length == 0 || line[0] == '#')
                 continue;
             int equals = line.IndexOf('=');
