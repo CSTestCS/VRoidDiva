@@ -79,6 +79,9 @@ public sealed class GameData : IDisposable
     public string ItemTableEntryName { get; private set; }
     public TextTable ModuleTable { get; private set; }
     public string ModuleTableEntryName { get; private set; }
+
+    /// <summary>The stock module table is DIVAFILE-encrypted; the mod's table is written the same way.</summary>
+    public bool ModuleTableEncrypted { get; private set; }
     public Character Character { get; private set; }
 
     /// <summary>Rpk values of every object of the character's default costume (the parts a module replaces).</summary>
@@ -229,18 +232,63 @@ public sealed class GameData : IDisposable
         var memory = new MemoryStream();
         stream.Source.Seek(0, SeekOrigin.Begin);
         stream.Source.CopyTo(memory);
-        return memory.ToArray();
+        return Unwrap(memory.ToArray());
     }
 
     private static FarcArchive OpenFarc(byte[] bytes) => BinaryFile.Load<FarcArchive>(new MemoryStream(bytes));
 
-    private static byte[] ReadEntry(FarcArchive farc, string name)
+    private static byte[] ReadEntry(FarcArchive farc, string name) => Unwrap(ReadRawEntry(farc, name));
+
+    private static byte[] ReadRawEntry(FarcArchive farc, string name)
     {
         using var stream = farc.Open(name, EntryStreamMode.MemoryStream);
         var memory = new MemoryStream();
         stream.Source.Seek(0, SeekOrigin.Begin);
         stream.Source.CopyTo(memory);
         return memory.ToArray();
+    }
+
+    internal static bool IsWrapped(byte[] bytes) => bytes.Length >= 16 && Encoding.ASCII.GetString(bytes, 0, 8) == "DIVAFILE";
+
+    /// <summary>Encrypts bytes into the DIVAFILE wrapper, the inverse of <see cref="Unwrap"/>.</summary>
+    internal static byte[] Wrap(byte[] plain)
+    {
+        using var aes = System.Security.Cryptography.Aes.Create();
+        aes.Key = Encoding.ASCII.GetBytes("file access deny");
+        int padded = (plain.Length + 15) / 16 * 16;
+        var block = new byte[padded];
+        plain.CopyTo(block, 0);
+        var encrypted = aes.EncryptEcb(block, System.Security.Cryptography.PaddingMode.None);
+
+        var output = new byte[16 + encrypted.Length];
+        Encoding.ASCII.GetBytes("DIVAFILE").CopyTo(output, 0);
+        BitConverter.GetBytes((uint)encrypted.Length).CopyTo(output, 8);
+        BitConverter.GetBytes((uint)plain.Length).CopyTo(output, 12);
+        encrypted.CopyTo(output, 16);
+        return output;
+    }
+
+    /// <summary>
+    /// Mega Mix+ keeps some tables (e.g. gm_module_id.bin) in the PS4 "DIVAFILE" encrypted wrapper:
+    /// "DIVAFILE", encrypted size, plain size, then AES-128-ECB data. Returns the plain bytes.
+    /// </summary>
+    internal static byte[] Unwrap(byte[] bytes)
+    {
+        if (!IsWrapped(bytes))
+            return bytes;
+
+        int plainSize = (int)BitConverter.ToUInt32(bytes, 12);
+        using var decrypted = MikuMikuLibrary.Cryptography.DivafileDecryptor.DecryptToMemoryStream(new MemoryStream(bytes));
+        var plain = decrypted.ToArray();
+        return plainSize > 0 && plainSize <= plain.Length ? plain[..plainSize] : plain;
+    }
+
+    /// <summary>For error messages: the first bytes of a file in hex and as text.</summary>
+    internal static string Preview(byte[] bytes)
+    {
+        var head = bytes.Take(48).ToArray();
+        string text = new string(head.Select(b => b >= 32 && b < 127 ? (char)b : '.').ToArray());
+        return $"{bytes.Length} bytes, starts with {System.Convert.ToHexString(head)} ({text})";
     }
 
     private void LoadTables(Action<string> log)
@@ -259,7 +307,7 @@ public sealed class GameData : IDisposable
 
             byte[] bytes = ReadEntry(farc, entry);
             if (!TextTable.LooksLikeText(bytes))
-                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported.");
+                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported. {Preview(bytes)}");
 
             ItemTableEntryName = entry;
             ItemTable = TextTable.Parse(bytes);
@@ -273,9 +321,11 @@ public sealed class GameData : IDisposable
         {
             string entry = farc.FileNames.FirstOrDefault(x => x.StartsWith("gm_module_id", StringComparison.OrdinalIgnoreCase))
                            ?? farc.FileNames.First();
-            byte[] bytes = ReadEntry(farc, entry);
+            byte[] raw = ReadRawEntry(farc, entry);
+            ModuleTableEncrypted = IsWrapped(raw);
+            byte[] bytes = Unwrap(raw);
             if (!TextTable.LooksLikeText(bytes))
-                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported.");
+                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported. {Preview(raw)}");
 
             ModuleTableEntryName = entry;
             ModuleTable = TextTable.Parse(bytes);

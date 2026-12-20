@@ -43,6 +43,7 @@ public sealed class AvatarManifest
     public string ModuleLengthKey { get; set; }
     public string ItemTableEntryName { get; set; }
     public string ModuleTableEntryName { get; set; }
+    public bool ModuleTableEncrypted { get; set; }
     public int BodyRpk { get; set; }
     public List<int> HiddenRpks { get; set; } = new();
 
@@ -139,6 +140,7 @@ public static class ModOutput
         manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk).ToList();
         manifest.ItemTableEntryName = game.ItemTableEntryName;
         manifest.ModuleTableEntryName = game.ModuleTableEntryName;
+        manifest.ModuleTableEncrypted = game.ModuleTableEncrypted;
 
         manifest.ObjDbPath = ModPath(game.FindRomPath("obj_db.bin", "rom/objset/obj_db.bin"));
         manifest.TexDbPath = ModPath(game.FindRomPath("tex_db.bin", "rom/objset/tex_db.bin"));
@@ -350,7 +352,11 @@ public static class ModOutput
             table.Set(group.First().ModuleLengthKey ?? "module.data_list.length", index);
 
             string path = Path.Combine(modDirectory, group.Key);
-            WriteFarc(path, (group.First().ModuleTableEntryName ?? "gm_module_id.bin", new MemoryStream(table.ToBytes())));
+            // Written in the same form as the stock table (DIVAFILE-encrypted on Mega Mix+).
+            byte[] moduleBytes = table.ToBytes();
+            if (group.First().ModuleTableEncrypted)
+                moduleBytes = GameData.Wrap(moduleBytes);
+            WriteFarc(path, (group.First().ModuleTableEntryName ?? "gm_module_id.bin", new MemoryStream(moduleBytes)));
             written.Add(path);
         }
 

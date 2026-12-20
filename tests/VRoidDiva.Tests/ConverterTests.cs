@@ -328,6 +328,23 @@ public class GameArchiveTests
     }
 }
 
+public class DivaFileTests
+{
+    [Fact]
+    public void DivaFileRoundTripsAndMatchesMikuMikuLibrary()
+    {
+        var plain = System.Text.Encoding.UTF8.GetBytes("module.0.chara=MIKU\nmodule.0.id=0\nmodule.data_list.length=1\n");
+        var wrapped = GameData.Wrap(plain);
+        Assert.True(GameData.IsWrapped(wrapped));
+        Assert.Equal(plain, GameData.Unwrap(wrapped));
+
+        // MikuMikuLibrary's own DIVAFILE reader agrees.
+        using var decrypted = MikuMikuLibrary.Cryptography.DivafileDecryptor.DecryptToMemoryStream(new MemoryStream(wrapped));
+        Assert.Equal(plain, decrypted.ToArray().Take(plain.Length).ToArray());
+        Assert.Same(plain, GameData.Unwrap(plain));
+    }
+}
+
 public class SettingsTests
 {
     [Fact]
