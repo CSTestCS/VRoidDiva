@@ -1,0 +1,430 @@
+using System.Numerics;
+using System.Text;
+using MikuMikuLibrary.Archives;
+using MikuMikuLibrary.Archives.CriMw;
+using MikuMikuLibrary.IO;
+using MikuMikuLibrary.Objects;
+using MikuMikuLibrary.Objects.Extra.Blocks;
+using MikuMikuLibrary.Objects.Extra.Parameters;
+
+namespace VRoidDiva.Game;
+
+public sealed class Character
+{
+    public string Name; // module "chara" value, e.g. MIKU
+    public string Prefix; // item / object prefix, e.g. MIK
+
+    public string ItemTableFileName => $"{Prefix.ToLowerInvariant()}itm_tbl.txt";
+    public string ObjectSetPrefix => $"{Prefix}ITM";
+
+    public static readonly IReadOnlyList<Character> All = new[]
+    {
+        new Character { Name = "MIKU", Prefix = "MIK" }, new Character { Name = "RIN", Prefix = "RIN" },
+        new Character { Name = "LEN", Prefix = "LEN" }, new Character { Name = "LUKA", Prefix = "LUK" },
+        new Character { Name = "NERU", Prefix = "NER" }, new Character { Name = "HAKU", Prefix = "HAK" },
+        new Character { Name = "KAITO", Prefix = "KAI" }, new Character { Name = "MEIKO", Prefix = "MEI" },
+        new Character { Name = "SAKINE", Prefix = "SAK" }, new Character { Name = "TETO", Prefix = "TET" }
+    };
+
+    public static Character Find(string name) =>
+        All.FirstOrDefault(x => x.Name.Equals(name?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+                                x.Prefix.Equals(name?.Trim(), StringComparison.OrdinalIgnoreCase)) ?? All[0];
+}
+
+/// <summary>A bone of the stock character, in the game's bind pose.</summary>
+public sealed class ReferenceBone
+{
+    public string Name;
+    public uint Id;
+    public bool IsEx;
+    public Matrix4x4 InverseBindPose;
+    public Matrix4x4 BindPose; // world transform at bind pose (row-vector convention)
+    public string ParentName;
+
+    public Vector3 Position => BindPose.Translation;
+
+    public Quaternion Rotation
+    {
+        get
+        {
+            Matrix4x4.Decompose(BindPose, out _, out var rotation, out _);
+            return Quaternion.Normalize(rotation);
+        }
+    }
+}
+
+/// <summary>
+/// Everything the converter takes from the user's own game files: the stock character's
+/// skeleton (bone IDs and bind pose), its EX nodes, the item and module tables used as
+/// templates, and a stock osage skin parameter set used as the physics baseline.
+/// No game data is shipped with the mod.
+/// </summary>
+public sealed class GameData : IDisposable
+{
+    private readonly List<CpkArchive> mCpks = new();
+    private readonly Dictionary<string, (CpkArchive Cpk, string Entry)> mFiles = new(StringComparer.OrdinalIgnoreCase);
+
+    public Dictionary<string, ReferenceBone> Bones { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>EX node definitions (constraints / expressions) of the stock objects, by node name.</summary>
+    public Dictionary<string, NodeBlock> ExBlocks { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public List<string> ReferenceObjects { get; } = new();
+
+    /// <summary>Stock objects that are skinned to the hips (the costume's body), largest first.</summary>
+    public List<string> BodyObjects { get; } = new();
+    public OsageSkinParameter OsageTemplate { get; private set; }
+    public TextTable ItemTable { get; private set; }
+    public string ItemTableEntryName { get; private set; }
+    public TextTable ModuleTable { get; private set; }
+    public string ModuleTableEntryName { get; private set; }
+    public Character Character { get; private set; }
+
+    /// <summary>Rpk values of every object of the character's default costume (the parts a module replaces).</summary>
+    public List<int> DefaultCostumeRpks { get; } = new();
+
+    /// <summary>Items of the default costume, as "item.N" key prefixes of <see cref="ItemTable"/>.</summary>
+    public List<string> DefaultCostumeItems { get; } = new();
+
+    public static GameData Load(string gameDirectory, Character character, Action<string> log)
+    {
+        var data = new GameData { Character = character };
+
+        var cpkPaths = Directory.GetFiles(gameDirectory, "*.cpk", SearchOption.TopDirectoryOnly)
+            .OrderBy(x => Path.GetFileName(x).Equals("diva_main.cpk", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (cpkPaths.Count == 0)
+            throw new FileNotFoundException($"No .cpk archives were found in '{gameDirectory}'. Is this the Mega Mix+ folder?");
+
+        foreach (string path in cpkPaths)
+        {
+            try
+            {
+                var cpk = BinaryFile.Load<CpkArchive>(path);
+                data.mCpks.Add(cpk);
+                foreach (string entry in cpk.FileNames)
+                    data.mFiles.TryAdd(entry.Replace('\\', '/').TrimStart('/'), (cpk, entry));
+                log?.Invoke($"Read {Path.GetFileName(path)}");
+            }
+            catch (Exception e)
+            {
+                log?.Invoke($"Skipped {Path.GetFileName(path)}: {e.Message}");
+            }
+        }
+
+        data.LoadTables(log);
+        data.LoadReferenceObjects(log);
+        return data;
+    }
+
+    /// <summary>Builds game data directly from already loaded pieces (used by tests).</summary>
+    public static GameData FromParts(Character character, IEnumerable<ObjectSet> referenceSets, TextTable itemTable,
+        TextTable moduleTable, OsageSkinParameter osageTemplate = null)
+    {
+        var data = new GameData
+        {
+            Character = character,
+            ItemTable = itemTable,
+            ItemTableEntryName = character.ItemTableFileName,
+            ModuleTable = moduleTable,
+            ModuleTableEntryName = "gm_module_id.bin",
+            OsageTemplate = osageTemplate
+        };
+
+        data.FindDefaultCostume();
+        foreach (var set in referenceSets)
+            data.AddObjectSet(set, "test");
+        return data;
+    }
+
+    public bool HasFile(string romPath) => mFiles.ContainsKey(romPath);
+
+    /// <summary>
+    /// Where the game keeps a file (e.g. "tex_db.bin" → "rom/objset/tex_db.bin"), so mod files are
+    /// written next to the stock ones. Falls back to <paramref name="fallback"/>.
+    /// </summary>
+    public string FindRomPath(string fileName, string fallback)
+    {
+        if (mFiles.Count == 0)
+            return fallback;
+
+        return mFiles.Keys
+            .Where(x => x.StartsWith("rom/", StringComparison.OrdinalIgnoreCase) &&
+                        (x.Equals("rom/" + fileName, StringComparison.OrdinalIgnoreCase) ||
+                         x.EndsWith("/" + fileName, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(x => x.Length)
+            .FirstOrDefault() ?? fallback;
+    }
+
+    public byte[] ReadFile(string romPath)
+    {
+        if (!mFiles.TryGetValue(romPath, out var file))
+            return null;
+
+        using var stream = file.Cpk.Open(file.Entry, EntryStreamMode.MemoryStream);
+        var memory = new MemoryStream();
+        stream.Source.Seek(0, SeekOrigin.Begin);
+        stream.Source.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private static FarcArchive OpenFarc(byte[] bytes) => BinaryFile.Load<FarcArchive>(new MemoryStream(bytes));
+
+    private static byte[] ReadEntry(FarcArchive farc, string name)
+    {
+        using var stream = farc.Open(name, EntryStreamMode.MemoryStream);
+        var memory = new MemoryStream();
+        stream.Source.Seek(0, SeekOrigin.Begin);
+        stream.Source.CopyTo(memory);
+        return memory.ToArray();
+    }
+
+    private void LoadTables(Action<string> log)
+    {
+        // Character item table (rom/chritm_prop.farc → mikitm_tbl.txt etc.).
+        var chritm = ReadFile("rom/chritm_prop.farc")
+                     ?? throw new FileNotFoundException("rom/chritm_prop.farc was not found in the game archives.");
+        using (var farc = OpenFarc(chritm))
+        {
+            string entry = farc.FileNames.FirstOrDefault(x =>
+                               x.Equals(Character.ItemTableFileName, StringComparison.OrdinalIgnoreCase))
+                           ?? farc.FileNames.FirstOrDefault(x =>
+                               x.StartsWith(Character.Prefix.ToLowerInvariant() + "itm_tbl", StringComparison.OrdinalIgnoreCase))
+                           ?? throw new InvalidDataException(
+                               $"chritm_prop.farc has no item table for {Character.Name}. Entries: {string.Join(", ", farc.FileNames)}");
+
+            byte[] bytes = ReadEntry(farc, entry);
+            if (!TextTable.LooksLikeText(bytes))
+                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported.");
+
+            ItemTableEntryName = entry;
+            ItemTable = TextTable.Parse(bytes);
+            log?.Invoke($"Item table: {entry} ({ItemTable.GetInt("item.length")} items)");
+        }
+
+        // Module table (rom/gm_module_tbl.farc → gm_module_id.bin).
+        var gmModule = ReadFile("rom/gm_module_tbl.farc")
+                       ?? throw new FileNotFoundException("rom/gm_module_tbl.farc was not found in the game archives.");
+        using (var farc = OpenFarc(gmModule))
+        {
+            string entry = farc.FileNames.FirstOrDefault(x => x.StartsWith("gm_module_id", StringComparison.OrdinalIgnoreCase))
+                           ?? farc.FileNames.First();
+            byte[] bytes = ReadEntry(farc, entry);
+            if (!TextTable.LooksLikeText(bytes))
+                throw new InvalidDataException($"{entry} is not a text table; this game version is not supported.");
+
+            ModuleTableEntryName = entry;
+            ModuleTable = TextTable.Parse(bytes);
+            log?.Invoke($"Module table: {entry} ({ModuleTable.GetInt("module.data_list.length")} modules)");
+        }
+
+        FindDefaultCostume();
+    }
+
+    private void FindDefaultCostume()
+    {
+        // The costume used by the character's first stock module (normally cos.0 = COS_001).
+        int cosIndex = ItemTable.IndexWhere("cos", i => ItemTable.GetInt($"cos.{i}.id") == 0);
+        if (cosIndex < 0)
+            cosIndex = 0;
+
+        int itemCount = ItemTable.GetInt($"cos.{cosIndex}.item.length");
+        var itemNumbers = Enumerable.Range(0, itemCount).Select(i => ItemTable.GetInt($"cos.{cosIndex}.item.{i}")).ToHashSet();
+
+        for (int i = 0; i < ItemTable.GetInt("item.length"); i++)
+        {
+            if (!itemNumbers.Contains(ItemTable.GetInt($"item.{i}.no")))
+                continue;
+
+            DefaultCostumeItems.Add($"item.{i}");
+            for (int o = 0; o < ItemTable.GetInt($"item.{i}.data.obj.length"); o++)
+            {
+                int rpk = ItemTable.GetInt($"item.{i}.data.obj.{o}.rpk", -1);
+                if (rpk >= 0 && !DefaultCostumeRpks.Contains(rpk))
+                    DefaultCostumeRpks.Add(rpk);
+            }
+        }
+    }
+
+    private void LoadReferenceObjects(Action<string> log)
+    {
+        var objsetNames = new List<string>();
+        foreach (string item in DefaultCostumeItems)
+        {
+            for (int s = 0; s < ItemTable.GetInt($"{item}.objset.length"); s++)
+            {
+                string name = ItemTable.Get($"{item}.objset.{s}");
+                if (!string.IsNullOrEmpty(name) && !objsetNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    objsetNames.Add(name);
+            }
+        }
+
+        foreach (string name in objsetNames)
+        {
+            var bytes = ReadFile($"rom/objset/{name.ToLowerInvariant()}.farc");
+            if (bytes == null)
+            {
+                log?.Invoke($"  {name}.farc not found, skipped");
+                continue;
+            }
+
+            using var farc = OpenFarc(bytes);
+            foreach (string entry in farc.FileNames.Where(x => x.EndsWith("_obj.bin", StringComparison.OrdinalIgnoreCase)))
+            {
+                var set = BinaryFile.Load<ObjectSet>(new MemoryStream(ReadEntry(farc, entry)));
+                AddObjectSet(set, name);
+            }
+        }
+
+        log?.Invoke($"Reference skeleton: {Bones.Count(x => !x.Value.IsEx)} bones, {ExBlocks.Count} EX nodes " +
+                    $"from {ReferenceObjects.Count} objects");
+
+        // A stock osage parameter set (hair of the default costume) as the physics baseline.
+        foreach (string obj in ReferenceObjects)
+        {
+            var bytes = ReadFile($"rom/skin_param/ext_skp_{obj.ToLowerInvariant()}.txt");
+            if (bytes == null)
+                continue;
+
+            try
+            {
+                var set = BinaryFile.Load<OsageSkinParameterSet>(new MemoryStream(bytes));
+                OsageTemplate = set.Parameters.FirstOrDefault(x => x.Nodes.Count > 1) ?? set.Parameters.FirstOrDefault();
+                if (OsageTemplate != null)
+                {
+                    log?.Invoke($"Physics baseline: {OsageTemplate.Name} from ext_skp_{obj.ToLowerInvariant()}.txt");
+                    break;
+                }
+            }
+            catch (Exception e)
+            {
+                log?.Invoke($"  ext_skp_{obj.ToLowerInvariant()}.txt could not be read: {e.Message}");
+            }
+        }
+    }
+
+    public void AddObjectSet(ObjectSet objectSet, string label)
+    {
+        foreach (var obj in objectSet.Objects.Where(x => x.Skin != null))
+        {
+            ReferenceObjects.Add(obj.Name);
+            if (obj.Skin.Bones.Any(x => x.Name.Equals("kl_kosi_etc_wj", StringComparison.OrdinalIgnoreCase)))
+                BodyObjects.Add(obj.Name);
+
+            foreach (var block in obj.Skin.Blocks.OfType<NodeBlock>())
+            {
+                if (block is ConstraintBlock or ExpressionBlock && !string.IsNullOrEmpty(block.Name))
+                    ExBlocks.TryAdd(block.Name, block);
+            }
+
+            foreach (var bone in obj.Skin.Bones)
+            {
+                if (Bones.ContainsKey(bone.Name) || !Matrix4x4.Invert(bone.InverseBindPoseMatrix, out var bindPose))
+                    continue;
+
+                Bones[bone.Name] = new ReferenceBone
+                {
+                    Name = bone.Name,
+                    Id = bone.Id,
+                    IsEx = bone.IsEx,
+                    InverseBindPose = bone.InverseBindPoseMatrix,
+                    BindPose = bindPose,
+                    ParentName = bone.Parent?.Name
+                };
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var cpk in mCpks)
+            cpk.Dispose();
+        mCpks.Clear();
+    }
+}
+
+/// <summary>
+/// The game's "key=value" text tables (item tables, module table). Keys keep their original
+/// spelling; output is sorted like the stock files.
+/// </summary>
+public sealed class TextTable
+{
+    private readonly SortedDictionary<string, string> mValues = new(StringComparer.Ordinal);
+
+    public IReadOnlyDictionary<string, string> Values => mValues;
+
+    public static bool LooksLikeText(byte[] bytes)
+    {
+        int sample = Math.Min(bytes.Length, 512);
+        int equals = 0;
+        for (int i = 0; i < sample; i++)
+        {
+            if (bytes[i] == 0)
+                return false;
+            if (bytes[i] == '=')
+                equals++;
+        }
+
+        return equals > 0;
+    }
+
+    public static TextTable Parse(byte[] bytes) => Parse(Encoding.UTF8.GetString(bytes));
+
+    public static TextTable Parse(string text)
+    {
+        var table = new TextTable();
+        foreach (string raw in text.Split('\n'))
+        {
+            string line = raw.TrimEnd('\r');
+            if (line.Length == 0 || line[0] == '#')
+                continue;
+            int equals = line.IndexOf('=');
+            if (equals > 0)
+                table.mValues[line[..equals]] = line[(equals + 1)..];
+        }
+
+        return table;
+    }
+
+    public string Get(string key, string fallback = null) => mValues.TryGetValue(key, out string value) ? value : fallback;
+
+    public int GetInt(string key, int fallback = 0) =>
+        mValues.TryGetValue(key, out string value) && int.TryParse(value, out int result) ? result : fallback;
+
+    public void Set(string key, string value) => mValues[key] = value;
+    public void Set(string key, int value) => mValues[key] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    public void Remove(string key) => mValues.Remove(key);
+
+    /// <summary>All keys below "prefix." with the prefix removed.</summary>
+    public IEnumerable<(string Key, string Value)> Subtree(string prefix)
+    {
+        string dotted = prefix + ".";
+        foreach (var (key, value) in mValues)
+        {
+            if (key.StartsWith(dotted, StringComparison.Ordinal))
+                yield return (key[dotted.Length..], value);
+        }
+    }
+
+    public int IndexWhere(string listName, Func<int, bool> predicate)
+    {
+        int length = GetInt($"{listName}.length");
+        for (int i = 0; i < length; i++)
+        {
+            if (predicate(i))
+                return i;
+        }
+
+        return -1;
+    }
+
+    public byte[] ToBytes()
+    {
+        var builder = new StringBuilder();
+        foreach (var (key, value) in mValues)
+            builder.Append(key).Append('=').Append(value).Append('\n');
+        return new UTF8Encoding(false).GetBytes(builder.ToString());
+    }
+}

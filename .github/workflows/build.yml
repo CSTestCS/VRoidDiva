@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Download sample avatars for the tests
+        run: |
+          mkdir -p samples
+          curl -sSLf -o samples/Seed-san.vrm https://raw.githubusercontent.com/vrm-c/vrm-specification/master/samples/Seed-san/vrm/Seed-san.vrm
+          curl -sSLf -o samples/AvatarSample_A.vrm https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/stable/AvatarSample_A.vrm
+      - name: Test
+        env:
+          VROIDDIVA_SAMPLES: ${{ github.workspace }}/samples
+        run: dotnet test tests/VRoidDiva.Tests -c Release
+      - name: Package
+        run: build/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRoidDiva
+          path: artifacts/VRoidDiva

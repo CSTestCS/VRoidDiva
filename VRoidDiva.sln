@@ -1,0 +1,48 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{8C31EB21-1039-4527-B879-EFCDA325FA51}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VRoidDiva.Converter", "src\VRoidDiva.Converter\VRoidDiva.Converter.csproj", "{DE5F71D8-D153-4297-A458-619CC7894FE7}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{A48F6323-BD20-4D8B-9E87-46A67C0F9089}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "VRoidDiva.Tests", "tests\VRoidDiva.Tests\VRoidDiva.Tests.csproj", "{9748A669-BB08-4D2D-ADD6-4A814F4EA65E}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "external", "external", "{25B52041-DB39-4CD5-B54C-076CC83DF4FF}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "MikuMikuLibrary", "MikuMikuLibrary", "{7B85335E-6258-443F-8294-7AB826FFB2E9}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MikuMikuLibrary", "external\MikuMikuLibrary\MikuMikuLibrary\MikuMikuLibrary.csproj", "{EB5DC929-6DA7-4805-8385-AC85120B2B19}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{DE5F71D8-D153-4297-A458-619CC7894FE7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DE5F71D8-D153-4297-A458-619CC7894FE7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DE5F71D8-D153-4297-A458-619CC7894FE7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DE5F71D8-D153-4297-A458-619CC7894FE7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9748A669-BB08-4D2D-ADD6-4A814F4EA65E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9748A669-BB08-4D2D-ADD6-4A814F4EA65E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9748A669-BB08-4D2D-ADD6-4A814F4EA65E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9748A669-BB08-4D2D-ADD6-4A814F4EA65E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{EB5DC929-6DA7-4805-8385-AC85120B2B19}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EB5DC929-6DA7-4805-8385-AC85120B2B19}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EB5DC929-6DA7-4805-8385-AC85120B2B19}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EB5DC929-6DA7-4805-8385-AC85120B2B19}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{DE5F71D8-D153-4297-A458-619CC7894FE7} = {8C31EB21-1039-4527-B879-EFCDA325FA51}
+		{9748A669-BB08-4D2D-ADD6-4A814F4EA65E} = {A48F6323-BD20-4D8B-9E87-46A67C0F9089}
+		{7B85335E-6258-443F-8294-7AB826FFB2E9} = {25B52041-DB39-4CD5-B54C-076CC83DF4FF}
+		{EB5DC929-6DA7-4805-8385-AC85120B2B19} = {7B85335E-6258-443F-8294-7AB826FFB2E9}
+	EndGlobalSection
+EndGlobal

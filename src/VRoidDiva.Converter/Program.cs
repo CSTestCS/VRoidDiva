@@ -1,0 +1,345 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using MikuMikuLibrary.Hashes;
+using VRoidDiva.Convert;
+using VRoidDiva.Game;
+using VRoidDiva.Mod;
+using VRoidDiva.Vrm;
+
+namespace VRoidDiva;
+
+public sealed class AvatarSettings
+{
+    public string Name;
+    public string Character = "MIKU";
+    public int MaxTextureSize = 2048;
+    public float LipSync = 1.0f;
+
+    /// <summary>Reads avatars/&lt;model&gt;.txt (optional): "name = ...", "character = RIN", "texture_size = 1024".</summary>
+    public static AvatarSettings Load(string vrmPath, string fallbackName)
+    {
+        var settings = new AvatarSettings { Name = fallbackName };
+        string path = Path.ChangeExtension(vrmPath, ".txt");
+        if (!File.Exists(path))
+            return settings;
+
+        foreach (string raw in File.ReadAllLines(path))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+                continue;
+            int equals = line.IndexOf('=');
+            if (equals <= 0)
+                continue;
+            string key = line[..equals].Trim().ToLowerInvariant();
+            string value = line[(equals + 1)..].Trim().Trim('"');
+            switch (key)
+            {
+                case "name":
+                    if (value.Length > 0)
+                        settings.Name = value;
+                    break;
+                case "character":
+                    settings.Character = Game.Character.Find(value).Name;
+                    break;
+                case "lip_sync":
+                    if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float lipSync))
+                        settings.LipSync = Math.Clamp(lipSync, 0, 3);
+                    else if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
+                        settings.LipSync = 0;
+                    break;
+                case "texture_size":
+                    if (int.TryParse(value, out int size) && size >= 256)
+                        settings.MaxTextureSize = Math.Min(4096, size);
+                    break;
+            }
+        }
+
+        return settings;
+    }
+
+    public override string ToString() =>
+        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+}
+
+public static class Program
+{
+    public const string ConverterVersion = "1.0.0";
+    private const int MaxSlots = 400;
+
+    private static StreamWriter sLog;
+
+    private static void Log(string message)
+    {
+        string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+        sLog?.WriteLine(line);
+        sLog?.Flush();
+        Console.WriteLine(line);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
+
+    private static bool sQuiet;
+
+    private static void ShowError(string text)
+    {
+        Log("ERROR: " + text);
+        if (sQuiet || !OperatingSystem.IsWindows())
+            return;
+        try
+        {
+            MessageBoxW(IntPtr.Zero, text, "VRoidDiva", 0x30 /* MB_ICONWARNING */ | 0x40000 /* MB_TOPMOST */);
+        }
+        catch
+        {
+            // No UI available.
+        }
+    }
+
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        string modDirectory = null, gameDirectory = null;
+        bool force = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--mod" when i + 1 < args.Length:
+                    modDirectory = args[++i];
+                    break;
+                case "--game" when i + 1 < args.Length:
+                    gameDirectory = args[++i];
+                    break;
+                case "--force":
+                    force = true;
+                    break;
+                case "--quiet":
+                    sQuiet = true;
+                    break;
+            }
+        }
+
+        // Default layout: <game>/mods/VRoidDiva/converter/VRoidDivaConverter.exe
+        modDirectory ??= Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
+        gameDirectory ??= Path.GetFullPath(Path.Combine(modDirectory, "..", ".."));
+
+        Directory.CreateDirectory(modDirectory);
+        try
+        {
+            sLog = new StreamWriter(Path.Combine(modDirectory, "VRoidDiva.log"), false, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Log file locked: continue without it.
+        }
+
+        Log($"VRoidDiva converter {ConverterVersion}");
+        Log($"Mod folder:  {modDirectory}");
+        Log($"Game folder: {gameDirectory}");
+
+        try
+        {
+            return Run(modDirectory, gameDirectory, force);
+        }
+        catch (Exception e)
+        {
+            Log(e.ToString());
+            ShowError($"VRoidDiva could not update the avatar modules:\n\n{e.Message}\n\nDetails are in {Path.Combine(modDirectory, "VRoidDiva.log")}");
+            return 1;
+        }
+        finally
+        {
+            sLog?.Dispose();
+        }
+    }
+
+    public static int Run(string modDirectory, string gameDirectory, bool force)
+    {
+        string avatarDirectory = Path.Combine(modDirectory, "avatars");
+        Directory.CreateDirectory(avatarDirectory);
+
+        var vrmFiles = Directory.GetFiles(avatarDirectory, "*.vrm", SearchOption.TopDirectoryOnly)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+
+        // Existing manifests (converted avatars).
+        var manifests = new Dictionary<string, AvatarManifest>(StringComparer.OrdinalIgnoreCase);
+        string cacheDirectory = Path.Combine(modDirectory, "cache");
+        if (Directory.Exists(cacheDirectory))
+        {
+            foreach (string path in Directory.GetFiles(cacheDirectory, "*.json"))
+            {
+                var manifest = ModOutput.LoadManifest(path);
+                if (manifest != null)
+                    manifests[Path.GetFileNameWithoutExtension(path)] = manifest;
+            }
+        }
+
+        var previousShared = ModOutput.SharedFiles(manifests.Values).Distinct().ToList();
+
+        // Remove avatars whose .vrm was deleted.
+        foreach (var (stem, manifest) in manifests.ToList())
+        {
+            if (vrmFiles.Any(x => Path.GetFileNameWithoutExtension(x).Equals(stem, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            Log($"Removing '{manifest.DisplayName}' (its .vrm is gone)");
+            DeleteFiles(modDirectory, manifest.Files);
+            File.Delete(ModOutput.ManifestPath(modDirectory, stem));
+            manifests.Remove(stem);
+        }
+
+        GameData game = null;
+        var failures = new List<string>();
+
+        try
+        {
+            foreach (string vrmPath in vrmFiles)
+            {
+                string stem = Path.GetFileNameWithoutExtension(vrmPath);
+                var settings = AvatarSettings.Load(vrmPath, stem);
+                string fingerprint = Fingerprint(vrmPath, settings);
+
+                manifests.TryGetValue(stem, out var existing);
+                if (!force && existing != null && existing.Version == ModOutput.ManifestVersion &&
+                    existing.Fingerprint == fingerprint &&
+                    existing.Files.All(x => File.Exists(Path.Combine(modDirectory, x))))
+                {
+                    Log($"'{settings.Name}' is up to date");
+                    continue;
+                }
+
+                Log($"Converting {Path.GetFileName(vrmPath)} as '{settings.Name}' ({settings.Character})");
+                try
+                {
+                    var character = Character.Find(settings.Character);
+                    if (game == null || game.Character.Name != character.Name)
+                    {
+                        game?.Dispose();
+                        game = GameData.Load(gameDirectory, character, Log);
+                    }
+
+                    int slot = existing?.Slot ?? PickSlot(stem, manifests.Values);
+                    var manifest = ConvertAvatar(vrmPath, settings, slot, game, modDirectory);
+                    manifest.Fingerprint = fingerprint;
+
+                    if (existing != null)
+                        DeleteFiles(modDirectory, existing.Files.Except(manifest.Files));
+
+                    ModOutput.SaveManifest(ModOutput.ManifestPath(modDirectory, stem), manifest);
+                    manifests[stem] = manifest;
+                }
+                catch (Exception e)
+                {
+                    Log(e.ToString());
+                    failures.Add($"{Path.GetFileName(vrmPath)}: {e.Message}");
+                }
+            }
+        }
+        finally
+        {
+            game?.Dispose();
+        }
+
+        // Shared databases are rewritten every time from the manifests.
+        var current = manifests.Values.OrderBy(x => x.Slot).ToList();
+        var shared = ModOutput.WriteShared(modDirectory, current);
+        var keep = ModOutput.SharedFiles(current).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        DeleteFiles(modDirectory, previousShared.Where(x => !keep.Contains(x)));
+
+        Log($"{current.Count} avatar module(s) installed: {string.Join(", ", current.Select(x => $"{x.DisplayName} (module {x.ModuleId})"))}");
+        if (shared.Count > 0)
+            Log($"Wrote {shared.Count} shared database files");
+
+        if (failures.Count > 0)
+        {
+            ShowError("Some avatars could not be converted:\n\n" + string.Join("\n", failures) +
+                      $"\n\nThe other modules still work. Details are in {Path.Combine(modDirectory, "VRoidDiva.log")}");
+            return 2;
+        }
+
+        return 0;
+    }
+
+    public static AvatarManifest ConvertAvatar(string vrmPath, AvatarSettings settings, int slot, GameData game,
+        string modDirectory)
+    {
+        var model = VrmModel.Load(vrmPath);
+        Log($"  VRM {model.SpecVersion}, {model.Nodes.Count} nodes, {model.Primitives.Count} primitives, " +
+            $"{model.SpringChains.Count} spring chains, {model.Expressions.Count} expressions");
+
+        var character = game.Character;
+        var manifest = new AvatarManifest
+        {
+            Version = ModOutput.ManifestVersion,
+            SourceFile = Path.GetFileName(vrmPath),
+            DisplayName = settings.Name,
+            Character = character.Name,
+            Slot = slot,
+            ModuleId = 8000 + slot,
+            ItemNumber = 8000 + slot,
+            CostumeId = 500 + slot,
+            ObjectSetName = $"{character.ObjectSetPrefix}{8000 + slot}"
+        };
+        manifest.ObjectSetId = MurmurHash.Calculate(manifest.ObjectSetName);
+        ModOutput.FillTemplates(manifest, game);
+
+        var converter = new AvatarConverter(model, game,
+            new ConvertOptions
+            {
+                ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync
+            }, m => Log("  " + m));
+        var result = converter.Convert();
+        foreach (string note in result.Notes)
+            Log("  note: " + note);
+
+        ModOutput.WriteAvatarFiles(modDirectory, manifest, result);
+        Log($"  done: module {manifest.ModuleId}, object set {manifest.ObjectSetName}, " +
+            $"{result.MappedBones} bones retargeted, {result.OsageChains} physics chains, lip sync {(result.LipSync ? "on" : "off")}");
+        return manifest;
+    }
+
+    private static int PickSlot(string stem, IEnumerable<AvatarManifest> existing)
+    {
+        var used = existing.Select(x => x.Slot).ToHashSet();
+        int slot = (int)(MurmurHash.Calculate(stem.ToLowerInvariant()) % MaxSlots);
+        for (int i = 0; i < MaxSlots; i++)
+        {
+            int candidate = (slot + i) % MaxSlots;
+            if (!used.Contains(candidate))
+                return candidate;
+        }
+
+        throw new InvalidOperationException($"Too many avatars (the limit is {MaxSlots}).");
+    }
+
+    private static string Fingerprint(string vrmPath, AvatarSettings settings)
+    {
+        using var sha = SHA256.Create();
+        using (var stream = File.OpenRead(vrmPath))
+        {
+            var hash = sha.ComputeHash(stream);
+            return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}";
+        }
+    }
+
+    private static void DeleteFiles(string modDirectory, IEnumerable<string> relativePaths)
+    {
+        foreach (string relative in relativePaths)
+        {
+            try
+            {
+                string path = Path.Combine(modDirectory, relative);
+                if (File.Exists(path))
+                    File.Delete(path);
+            }
+            catch (Exception e)
+            {
+                Log($"Could not delete {relative}: {e.Message}");
+            }
+        }
+    }
+}

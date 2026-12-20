@@ -1,0 +1,9 @@
+enabled = true
+include = ["."]
+dll = ["VRoidDiva.dll"]
+
+name = "VRoidDiva"
+description = "Adds your VRoid (.vrm) avatars as modules. Put .vrm files in the avatars folder and start the game."
+version = "1.0"
+date = "20.12.2026"
+author = "VRoidDiva"

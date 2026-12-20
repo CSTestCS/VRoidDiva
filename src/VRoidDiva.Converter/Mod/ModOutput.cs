@@ -1,0 +1,387 @@
+using System.Text;
+using System.Text.Json;
+using MikuMikuLibrary.Archives;
+using MikuMikuLibrary.Databases;
+using MikuMikuLibrary.Hashes;
+using MikuMikuLibrary.IO;
+using MikuMikuLibrary.Objects;
+using VRoidDiva.Convert;
+using VRoidDiva.Game;
+
+namespace VRoidDiva.Mod;
+
+public sealed class NamedId
+{
+    public string Name { get; set; }
+    public uint Id { get; set; }
+}
+
+/// <summary>
+/// Everything needed to (re)write the shared mod databases for one converted avatar, stored in
+/// cache/&lt;avatar&gt;.json so unchanged avatars are not converted again at every game start.
+/// </summary>
+public sealed class AvatarManifest
+{
+    public int Version { get; set; }
+    public string Fingerprint { get; set; }
+    public string SourceFile { get; set; }
+    public string DisplayName { get; set; }
+    public string Character { get; set; }
+    public int Slot { get; set; }
+    public int ModuleId { get; set; }
+    public int ItemNumber { get; set; }
+    public int CostumeId { get; set; }
+    public string ObjectSetName { get; set; }
+    public uint ObjectSetId { get; set; }
+    public List<NamedId> Objects { get; set; } = new();
+    public List<NamedId> Textures { get; set; } = new();
+    public List<string> Files { get; set; } = new(); // relative to the mod folder
+
+    // Templates taken from the stock tables (sub-keys without the "module.N." / "item.N." prefix).
+    public Dictionary<string, string> ModuleTemplate { get; set; } = new();
+    public Dictionary<string, string> ItemTemplate { get; set; } = new();
+    public string ModuleLengthKey { get; set; }
+    public string ItemTableEntryName { get; set; }
+    public string ModuleTableEntryName { get; set; }
+    public int BodyRpk { get; set; }
+    public List<int> HiddenRpks { get; set; } = new();
+
+    // Where the stock game keeps each database.
+    public string ObjDbPath { get; set; }
+    public string TexDbPath { get; set; }
+    public string ChritmPath { get; set; }
+    public string ModuleTablePath { get; set; }
+    public string StrArrayDirectory { get; set; }
+}
+
+public static class ModOutput
+{
+    public const int ManifestVersion = 1;
+
+    private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
+
+    public static string ManifestPath(string modDirectory, string avatarStem) =>
+        Path.Combine(modDirectory, "cache", avatarStem + ".json");
+
+    public static AvatarManifest LoadManifest(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? JsonSerializer.Deserialize<AvatarManifest>(File.ReadAllText(path)) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static void SaveManifest(string path, AvatarManifest manifest)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, JsonSerializer.Serialize(manifest, sJson));
+    }
+
+    /// <summary>Fills the parts of the manifest that come from the stock tables.</summary>
+    public static void FillTemplates(AvatarManifest manifest, GameData game)
+    {
+        var character = game.Character;
+
+        // Module template: the character's first stock module.
+        var modules = new List<(int Index, int Id)>();
+        foreach (var (key, value) in game.ModuleTable.Values)
+        {
+            var parts = key.Split('.');
+            if (parts.Length == 3 && parts[0] == "module" && parts[2] == "chara" && int.TryParse(parts[1], out int index) &&
+                value.Equals(character.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                modules.Add((index, game.ModuleTable.GetInt($"module.{index}.id", int.MaxValue)));
+            }
+        }
+
+        if (modules.Count == 0)
+            throw new InvalidDataException($"The module table has no {character.Name} module to use as a template.");
+
+        int moduleIndex = modules.OrderBy(x => x.Id).First().Index;
+        manifest.ModuleTemplate = game.ModuleTable.Subtree($"module.{moduleIndex}").ToDictionary(x => x.Key, x => x.Value);
+        manifest.ModuleLengthKey = game.ModuleTable.Values.Keys.FirstOrDefault(x =>
+            x.StartsWith("module.", StringComparison.Ordinal) && x.EndsWith("length", StringComparison.Ordinal) &&
+            !x.Split('.').Any(p => p.All(char.IsDigit))) ?? "module.data_list.length";
+
+        // Item template: the default costume's item that carries the body.
+        string bodyItem = null;
+        int bodyRpk = -1;
+        foreach (string item in game.DefaultCostumeItems)
+        {
+            for (int o = 0; o < game.ItemTable.GetInt($"{item}.data.obj.length"); o++)
+            {
+                string uid = game.ItemTable.Get($"{item}.data.obj.{o}.uid");
+                if (uid != null && game.BodyObjects.Contains(uid, StringComparer.OrdinalIgnoreCase))
+                {
+                    bodyItem = item;
+                    bodyRpk = game.ItemTable.GetInt($"{item}.data.obj.{o}.rpk");
+                    break;
+                }
+            }
+
+            if (bodyItem != null)
+                break;
+        }
+
+        if (bodyItem == null)
+        {
+            bodyItem = game.DefaultCostumeItems.FirstOrDefault()
+                       ?? throw new InvalidDataException($"The default {character.Name} costume has no items.");
+            bodyRpk = game.ItemTable.GetInt($"{bodyItem}.data.obj.0.rpk");
+        }
+
+        manifest.ItemTemplate = game.ItemTable.Subtree(bodyItem).ToDictionary(x => x.Key, x => x.Value);
+        manifest.BodyRpk = bodyRpk;
+        manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk).ToList();
+        manifest.ItemTableEntryName = game.ItemTableEntryName;
+        manifest.ModuleTableEntryName = game.ModuleTableEntryName;
+
+        manifest.ObjDbPath = ModPath(game.FindRomPath("obj_db.bin", "rom/objset/obj_db.bin"));
+        manifest.TexDbPath = ModPath(game.FindRomPath("tex_db.bin", "rom/objset/tex_db.bin"));
+        manifest.ChritmPath = ModPath(game.FindRomPath("chritm_prop.farc", "rom/chritm_prop.farc"));
+        manifest.ModuleTablePath = ModPath(game.FindRomPath("gm_module_tbl.farc", "rom/gm_module_tbl.farc"));
+        manifest.StrArrayDirectory = "rom/lang2";
+    }
+
+    /// <summary>"rom/objset/obj_db.bin" → "rom/objset/mod_obj_db.bin" (DIVA Mod Loader mod database).</summary>
+    private static string ModPath(string romPath)
+    {
+        string directory = Path.GetDirectoryName(romPath)!.Replace('\\', '/');
+        return $"{directory}/mod_{Path.GetFileName(romPath)}";
+    }
+
+    /// <summary>Writes the avatar's object set archive and osage parameters.</summary>
+    public static void WriteAvatarFiles(string modDirectory, AvatarManifest manifest, ConvertResult result)
+    {
+        manifest.Files.Clear();
+
+        string baseName = manifest.ObjectSetName.ToLowerInvariant();
+        string objFileName = $"{baseName}_obj.bin";
+        string texFileName = $"{baseName}_tex.bin";
+
+        var objectSet = result.ObjectSet;
+        objectSet.Format = BinaryFormat.FT;
+        objectSet.TextureSet.Format = BinaryFormat.FT;
+
+        var objStream = new MemoryStream();
+        objectSet.Save(objStream, null, null, null, true);
+        var texStream = new MemoryStream();
+        objectSet.TextureSet.Save(texStream, true);
+
+        string farcRelative = $"rom/objset/{baseName}.farc";
+        WriteFarc(Path.Combine(modDirectory, farcRelative), (objFileName, objStream), (texFileName, texStream));
+        manifest.Files.Add(farcRelative);
+
+        if (result.SkinParameters.Parameters.Count > 0)
+        {
+            string skpRelative = $"rom/skin_param/ext_skp_{result.Body.Name.ToLowerInvariant()}.txt";
+            string skpPath = Path.Combine(modDirectory, skpRelative);
+            Directory.CreateDirectory(Path.GetDirectoryName(skpPath)!);
+            result.SkinParameters.Format = BinaryFormat.DT; // classic text format
+            using (var stream = File.Create(skpPath))
+                result.SkinParameters.Save(stream, true);
+            manifest.Files.Add(skpRelative);
+        }
+
+        manifest.Objects = objectSet.Objects.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
+        manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
+    }
+
+    public static string ObjectSetFileName(AvatarManifest manifest) => $"{manifest.ObjectSetName.ToLowerInvariant()}_obj.bin";
+
+    /// <summary>Paths of the shared files written by <see cref="WriteShared"/>, for cleanup.</summary>
+    public static IEnumerable<string> SharedFiles(IEnumerable<AvatarManifest> manifests)
+    {
+        foreach (var m in manifests)
+        {
+            yield return m.ObjDbPath;
+            yield return m.TexDbPath;
+            yield return m.ChritmPath;
+            yield return m.ModuleTablePath;
+            yield return $"{m.StrArrayDirectory}/mod_str_array.toml";
+        }
+    }
+
+    /// <summary>
+    /// Writes the DIVA Mod Loader "mod_" databases shared by all avatars: object and texture
+    /// databases, item tables, module table and module names.
+    /// </summary>
+    public static List<string> WriteShared(string modDirectory, IReadOnlyList<AvatarManifest> manifests)
+    {
+        var written = new List<string>();
+        if (manifests.Count == 0)
+            return written;
+
+        foreach (var group in manifests.GroupBy(x => x.ObjDbPath))
+        {
+            var database = new ObjectDatabase { Format = BinaryFormat.FT };
+            foreach (var m in group)
+            {
+                var set = new ObjectSetInfo
+                {
+                    Name = m.ObjectSetName,
+                    Id = m.ObjectSetId,
+                    FileName = ObjectSetFileName(m),
+                    TextureFileName = $"{m.ObjectSetName.ToLowerInvariant()}_tex.bin",
+                    ArchiveFileName = $"{m.ObjectSetName.ToLowerInvariant()}.farc"
+                };
+                set.Objects.AddRange(m.Objects.Select(x => new ObjectInfo { Name = x.Name, Id = x.Id }));
+                database.ObjectSets.Add(set);
+            }
+
+            written.Add(SaveBinary(database, Path.Combine(modDirectory, group.Key)));
+        }
+
+        foreach (var group in manifests.GroupBy(x => x.TexDbPath))
+        {
+            var database = new TextureDatabase { Format = BinaryFormat.FT };
+            foreach (var texture in group.SelectMany(x => x.Textures))
+                database.Textures.Add(new TextureInfo { Name = texture.Name, Id = texture.Id });
+            written.Add(SaveBinary(database, Path.Combine(modDirectory, group.Key)));
+        }
+
+        // Character item tables, one per character, in one archive.
+        foreach (var group in manifests.GroupBy(x => x.ChritmPath))
+        {
+            var entries = new List<(string, MemoryStream)>();
+            foreach (var character in group.GroupBy(x => x.ItemTableEntryName))
+            {
+                var table = new TextTable();
+                int index = 0;
+                foreach (var m in character.OrderBy(x => x.Slot))
+                {
+                    WriteItem(table, index, m);
+                    table.Set($"cos.{index}.id", m.CostumeId);
+                    table.Set($"cos.{index}.item.0", m.ItemNumber);
+                    table.Set($"cos.{index}.item.length", 1);
+                    index++;
+                }
+
+                table.Set("cos.length", index);
+                table.Set("item.length", index);
+                entries.Add((character.Key, new MemoryStream(table.ToBytes())));
+            }
+
+            string path = Path.Combine(modDirectory, group.Key);
+            WriteFarc(path, entries.ToArray());
+            written.Add(path);
+        }
+
+        // Module table.
+        foreach (var group in manifests.GroupBy(x => x.ModuleTablePath))
+        {
+            var table = new TextTable();
+            int index = 0;
+            foreach (var m in group.OrderBy(x => x.Slot))
+            {
+                foreach (var (key, value) in m.ModuleTemplate)
+                    table.Set($"module.{index}.{key}", value);
+
+                table.Set($"module.{index}.id", m.ModuleId);
+                table.Set($"module.{index}.name", AsciiName(m));
+                table.Set($"module.{index}.chara", m.Character);
+                table.Set($"module.{index}.cos", $"COS_{m.CostumeId + 1:D3}");
+                table.Set($"module.{index}.sort_index", m.ModuleId);
+                if (m.ModuleTemplate.ContainsKey("shop_price"))
+                    table.Set($"module.{index}.shop_price", 0);
+                index++;
+            }
+
+            table.Set(group.First().ModuleLengthKey ?? "module.data_list.length", index);
+
+            string path = Path.Combine(modDirectory, group.Key);
+            WriteFarc(path, (group.First().ModuleTableEntryName ?? "gm_module_id.bin", new MemoryStream(table.ToBytes())));
+            written.Add(path);
+        }
+
+        // Module names (DIVA Mod Loader grouped string array format).
+        foreach (var group in manifests.GroupBy(x => x.StrArrayDirectory))
+        {
+            var builder = new StringBuilder();
+            builder.AppendLine("# Generated by VRoidDiva. Module names shown in the game.");
+            foreach (var m in group.OrderBy(x => x.Slot))
+                builder.AppendLine($"module.{m.ModuleId} = \"{EscapeToml(m.DisplayName)}\"");
+
+            string path = Path.Combine(modDirectory, group.Key, "mod_str_array.toml");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, builder.ToString(), new UTF8Encoding(false));
+            written.Add(path);
+        }
+
+        return written;
+    }
+
+    private static void WriteItem(TextTable table, int index, AvatarManifest m)
+    {
+        string prefix = $"item.{index}";
+        foreach (var (key, value) in m.ItemTemplate)
+        {
+            // Object list and object sets are rebuilt below.
+            if (key.StartsWith("data.obj.", StringComparison.Ordinal) || key.StartsWith("objset.", StringComparison.Ordinal))
+                continue;
+            table.Set($"{prefix}.{key}", value);
+        }
+
+        table.Set($"{prefix}.no", m.ItemNumber);
+        table.Set($"{prefix}.name", AsciiName(m));
+        table.Set($"{prefix}.objset.0", m.ObjectSetName);
+        table.Set($"{prefix}.objset.length", 1);
+        if (m.ItemTemplate.ContainsKey("org_itm"))
+            table.Set($"{prefix}.org_itm", 0);
+
+        string body = m.Objects[0].Name;
+        string hide = m.Objects.Count > 1 ? m.Objects[1].Name : body;
+
+        int o = 0;
+        table.Set($"{prefix}.data.obj.{o}.rpk", m.BodyRpk);
+        table.Set($"{prefix}.data.obj.{o}.uid", body);
+        o++;
+        foreach (int rpk in m.HiddenRpks)
+        {
+            table.Set($"{prefix}.data.obj.{o}.rpk", rpk);
+            table.Set($"{prefix}.data.obj.{o}.uid", hide);
+            o++;
+        }
+
+        table.Set($"{prefix}.data.obj.length", o);
+    }
+
+    /// <summary>Table names are ASCII; the real (Unicode) name goes to the string array.</summary>
+    private static string AsciiName(AvatarManifest m)
+    {
+        var chars = m.DisplayName.Select(c => c < 128 && !char.IsControl(c) && c != '=' ? c : '_').ToArray();
+        string name = new string(chars).Trim();
+        return string.IsNullOrWhiteSpace(name.Replace("_", "")) ? $"VRoid {m.Slot}" : name;
+    }
+
+    private static string EscapeToml(string value) =>
+        value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", " ").Replace("\r", " ");
+
+    private static string SaveBinary(BinaryFile file, string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var stream = File.Create(path))
+            file.Save(stream, true);
+        return path;
+    }
+
+    private static void WriteFarc(string path, params (string Name, MemoryStream Data)[] entries)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var farc = new FarcArchive { IsCompressed = true, Alignment = 16 };
+        foreach (var (name, data) in entries)
+        {
+            data.Seek(0, SeekOrigin.Begin);
+            farc.Add(name, data, false, ConflictPolicy.Replace);
+        }
+
+        using var stream = File.Create(path);
+        farc.Save(stream, true);
+    }
+
+    public static uint IdFor(string name) => MurmurHash.Calculate(name);
+}
