@@ -307,6 +307,27 @@ public class ConverterTests
     }
 }
 
+public class GameArchiveTests
+{
+    [Fact]
+    public void FilesInPlatformFoldersAreFoundByTheirRomPath()
+    {
+        var game = SyntheticGame.Create();
+        game.AddFile("rom_ps4/rom/chritm_prop.farc", null);
+        game.AddFile("rom_steam/rom/chritm_prop.farc", null);
+        game.AddFile("rom_steam_dlc/rom/chritm_prop.farc", null);
+        game.AddFile("rom_steam/rom/objset/obj_db.bin", null);
+        game.AddFile("rom_steam_region/rom/lang2/str_array.toml", null);
+        game.AddFile("rom_steam/rom/lang2/str_array.toml", null);
+        game.AddFile("rom_steam/rom/skin_param/ext_skp_mikitm000.txt", null);
+
+        Assert.Equal("rom_steam/rom/chritm_prop.farc", game.EntryOf("rom/chritm_prop.farc"));
+        Assert.Equal("rom_steam_region/rom/lang2/str_array.toml", game.EntryOf("rom/lang2/str_array.toml"));
+        Assert.True(game.HasFile("rom/skin_param/ext_skp_mikitm000.txt"));
+        Assert.Equal("rom/objset/obj_db.bin", game.FindRomPath("obj_db.bin", "fallback"));
+    }
+}
+
 public class SettingsTests
 {
     [Fact]

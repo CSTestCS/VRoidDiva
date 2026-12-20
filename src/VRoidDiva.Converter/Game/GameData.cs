@@ -63,6 +63,7 @@ public sealed class GameData : IDisposable
 {
     private readonly List<CpkArchive> mCpks = new();
     private readonly Dictionary<string, (CpkArchive Cpk, string Entry)> mFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> mFileRanks = new(StringComparer.OrdinalIgnoreCase);
 
     public Dictionary<string, ReferenceBone> Bones { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -104,9 +105,14 @@ public sealed class GameData : IDisposable
             {
                 var cpk = BinaryFile.Load<CpkArchive>(path);
                 data.mCpks.Add(cpk);
+                int count = 0;
                 foreach (string entry in cpk.FileNames)
-                    data.mFiles.TryAdd(entry.Replace('\\', '/').TrimStart('/'), (cpk, entry));
-                log?.Invoke($"Read {Path.GetFileName(path)}");
+                {
+                    data.AddFile(entry, cpk);
+                    count++;
+                }
+
+                log?.Invoke($"Read {Path.GetFileName(path)} ({count} files)");
             }
             catch (Exception e)
             {
@@ -118,6 +124,49 @@ public sealed class GameData : IDisposable
         data.LoadReferenceObjects(log);
         return data;
     }
+
+    /// <summary>
+    /// Mega Mix+ keeps its files in platform folders inside the archives: "rom_steam/rom/...",
+    /// "rom_steam_region/rom/...", "rom_steam_dlc/rom/..." (and leftovers such as "rom_ps4").
+    /// Every file is indexed by its path from "rom/" on, which is also how mods address it.
+    /// When several folders have the same file, the one the Steam game uses wins.
+    /// </summary>
+    internal void AddFile(string entry, CpkArchive cpk)
+    {
+        string path = entry.Replace('\\', '/').TrimStart('/');
+        mFiles.TryAdd(path, (cpk, entry));
+
+        int slash = path.IndexOf('/');
+        if (slash <= 0)
+            return;
+
+        string root = path[..slash];
+        string rest = path[(slash + 1)..];
+        if (!root.StartsWith("rom", StringComparison.OrdinalIgnoreCase) || root.Equals("rom", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        // "rom_steam/rom/x" → "rom/x"; "rom_steam/x" (no inner rom folder) → "rom/x".
+        string key = rest.StartsWith("rom/", StringComparison.OrdinalIgnoreCase) ? rest : "rom/" + rest;
+        int rank = RootRank(root);
+        if (mFileRanks.TryGetValue(key, out int existing) && existing <= rank)
+            return;
+        if (!mFileRanks.ContainsKey(key) && mFiles.ContainsKey(key))
+            return; // a plain "rom/x" entry exists
+
+        mFiles[key] = (cpk, entry);
+        mFileRanks[key] = rank;
+    }
+
+    internal static int RootRank(string root) => root.ToLowerInvariant() switch
+    {
+        "rom_steam_region" => 0,
+        "rom_steam" => 1,
+        "rom_steam_dlc" => 2,
+        var r when r.StartsWith("rom_steam_region") => 3,
+        var r when r.StartsWith("rom_steam") => 4,
+        "rom_switch" or "rom_ps4" => 8,
+        _ => 6
+    };
 
     /// <summary>Builds game data directly from already loaded pieces (used by tests).</summary>
     public static GameData FromParts(Character character, IEnumerable<ObjectSet> referenceSets, TextTable itemTable,
@@ -141,6 +190,8 @@ public sealed class GameData : IDisposable
 
     public bool HasFile(string romPath) => mFiles.ContainsKey(romPath);
 
+    internal string EntryOf(string romPath) => mFiles.TryGetValue(romPath, out var file) ? file.Entry : null;
+
     /// <summary>
     /// Where the game keeps a file (e.g. "tex_db.bin" → "rom/objset/tex_db.bin"), so mod files are
     /// written next to the stock ones. Falls back to <paramref name="fallback"/>.
@@ -156,6 +207,17 @@ public sealed class GameData : IDisposable
                          x.EndsWith("/" + fileName, StringComparison.OrdinalIgnoreCase)))
             .OrderBy(x => x.Length)
             .FirstOrDefault() ?? fallback;
+    }
+
+    /// <summary>For error messages: archive entries whose name contains the text, and the top folders.</summary>
+    private string Describe(string text)
+    {
+        var matches = mFiles.Values.Select(x => x.Entry).Distinct()
+            .Where(x => x.Contains(text, StringComparison.OrdinalIgnoreCase)).Take(10).ToList();
+        var roots = mFiles.Values.Select(x => x.Entry.Replace('\\', '/').TrimStart('/'))
+            .Select(x => x.Contains('/') ? x[..x.IndexOf('/')] : "(root)").Distinct().Take(20);
+        return $"Matching entries: {(matches.Count > 0 ? string.Join(", ", matches) : "none")}. " +
+               $"Top folders: {string.Join(", ", roots)}.";
     }
 
     public byte[] ReadFile(string romPath)
@@ -185,7 +247,7 @@ public sealed class GameData : IDisposable
     {
         // Character item table (rom/chritm_prop.farc → mikitm_tbl.txt etc.).
         var chritm = ReadFile("rom/chritm_prop.farc")
-                     ?? throw new FileNotFoundException("rom/chritm_prop.farc was not found in the game archives.");
+                     ?? throw new FileNotFoundException("rom/chritm_prop.farc was not found in the game archives. " + Describe("chritm"));
         using (var farc = OpenFarc(chritm))
         {
             string entry = farc.FileNames.FirstOrDefault(x =>
@@ -206,7 +268,7 @@ public sealed class GameData : IDisposable
 
         // Module table (rom/gm_module_tbl.farc → gm_module_id.bin).
         var gmModule = ReadFile("rom/gm_module_tbl.farc")
-                       ?? throw new FileNotFoundException("rom/gm_module_tbl.farc was not found in the game archives.");
+                       ?? throw new FileNotFoundException("rom/gm_module_tbl.farc was not found in the game archives. " + Describe("module"));
         using (var farc = OpenFarc(gmModule))
         {
             string entry = farc.FileNames.FirstOrDefault(x => x.StartsWith("gm_module_id", StringComparison.OrdinalIgnoreCase))
