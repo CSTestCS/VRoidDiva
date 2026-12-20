@@ -617,4 +617,5 @@ __declspec(dllexport) void Init(void)
 
     run_converter();
     load_morphs();
+    runtime_log("Init done: %d avatar(s) with lip sync data", g_avatar_count);
 }

@@ -193,6 +193,8 @@ public static class Program
         }
 
         GameData game = null;
+        IdAllocator ids = null;
+        var validIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // manifests whose IDs can be kept
         var failures = new List<string>();
 
         try
@@ -222,8 +224,29 @@ public static class Program
                         game = GameData.Load(gameDirectory, character, Log);
                     }
 
+                    if (ids == null)
+                    {
+                        // IDs used by the game and other mods; this mod's avatars keep theirs when still free.
+                        ids = IdAllocator.Collect(game, modDirectory, Log);
+                        foreach (var (otherStem, other) in manifests)
+                        {
+                            string otherPrefix = Character.Find(other.Character).Prefix;
+                            if (ids.IsModuleFree(other.ModuleId) && ids.IsItemFree(otherPrefix, other.ItemNumber) &&
+                                ids.IsCostumeFree(otherPrefix, other.CostumeId))
+                            {
+                                ids.Reserve(other, otherPrefix);
+                                validIds.Add(otherStem);
+                            }
+                        }
+                    }
+
                     int slot = existing?.Slot ?? PickSlot(stem, manifests.Values);
-                    var manifest = ConvertAvatar(vrmPath, settings, slot, game, modDirectory);
+                    var reuse = existing != null && validIds.Contains(stem) &&
+                                existing.Character.Equals(character.Name, StringComparison.OrdinalIgnoreCase)
+                        ? existing
+                        : null;
+                    var manifest = ConvertAvatar(vrmPath, settings, slot, game, modDirectory, ids, reuse);
+                    validIds.Add(stem);
                     manifest.Fingerprint = fingerprint;
 
                     if (existing != null)
@@ -265,7 +288,7 @@ public static class Program
     }
 
     public static AvatarManifest ConvertAvatar(string vrmPath, AvatarSettings settings, int slot, GameData game,
-        string modDirectory)
+        string modDirectory, IdAllocator ids = null, AvatarManifest reuseIds = null)
     {
         var model = VrmModel.Load(vrmPath);
         Log($"  VRM {model.SpecVersion}, {model.Nodes.Count} nodes, {model.Primitives.Count} primitives, " +
@@ -279,11 +302,29 @@ public static class Program
             DisplayName = settings.Name,
             Character = character.Name,
             Slot = slot,
-            ModuleId = 8000 + slot,
-            ItemNumber = 8000 + slot,
-            CostumeId = 500 + slot,
             ObjectSetName = $"{character.ObjectSetPrefix}{8000 + slot}"
         };
+
+        if (reuseIds != null)
+        {
+            manifest.ModuleId = reuseIds.ModuleId;
+            manifest.ItemNumber = reuseIds.ItemNumber;
+            manifest.CostumeId = reuseIds.CostumeId;
+        }
+        else if (ids != null)
+        {
+            manifest.ModuleId = ids.TakeModule();
+            manifest.ItemNumber = ids.TakeItem(character.Prefix);
+            manifest.CostumeId = ids.TakeCostume(character.Prefix);
+        }
+        else
+        {
+            manifest.ModuleId = 1600 + slot % 400;
+            manifest.ItemNumber = 8000 + slot;
+            manifest.CostumeId = 500 + slot % 400;
+        }
+
+        Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3})");
         manifest.ObjectSetId = MurmurHash.Calculate(manifest.ObjectSetName);
         ModOutput.FillTemplates(manifest, game);
 

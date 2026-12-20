@@ -57,7 +57,7 @@ public sealed class AvatarManifest
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 2; // 2: blend shape lip sync (morph/*.vdm)
+    public const int ManifestVersion = 3; // 2: blend shape lip sync (morph/*.vdm); 3: module IDs below 2000
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 

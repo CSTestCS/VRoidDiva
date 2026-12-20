@@ -362,6 +362,32 @@ public class TextTableTests
     }
 }
 
+public class IdAllocatorTests
+{
+    private static byte[] Text(string s) => System.Text.Encoding.UTF8.GetBytes(s);
+
+    [Fact]
+    public void NewIdsAreFreeAndModuleIdsStayBelow2000()
+    {
+        var ids = new IdAllocator();
+        ids.AddTable("gm_module_id.bin", Text("#header\nmodule.0.id=0\nmodule.1.id=1000\nmodule.2.id=1001\nmodule.data_list.length=3\n"), true);
+        ids.AddTable("mdata_gm_module_id.bin", Text("module.0.id=1003\n"), false); // another mod
+        ids.AddTable("mikitm_tbl.txt", Text("item.0.no=1\nitem.1.no=700\nitem.1.data.obj.0.rpk=1\ncos.0.id=0\ncos.1.id=150\ncos.1.item.0=700\n"), true);
+        ids.AddTable("mikitm_tbl.txt", Text("item.0.no=701\ncos.0.id=151\n"), false);
+
+        Assert.Equal(1002, ids.TakeModule());
+        Assert.Equal(1004, ids.TakeModule());
+        Assert.Equal(702, ids.TakeItem("MIK"));
+        Assert.Equal(152, ids.TakeCostume("MIK"));
+        Assert.Equal(1, ids.TakeItem("RIN"));
+
+        Assert.False(ids.IsModuleFree(8003));
+        Assert.False(ids.IsModuleFree(1003));
+        Assert.True(ids.IsModuleFree(1500));
+        Assert.False(ids.IsCostumeFree("MIK", 999));
+    }
+}
+
 public class SettingsTests
 {
     [Fact]

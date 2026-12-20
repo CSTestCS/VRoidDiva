@@ -193,6 +193,52 @@ public sealed class GameData : IDisposable
 
     public bool HasFile(string romPath) => mFiles.ContainsKey(romPath);
 
+    /// <summary>
+    /// Every table of the given kind in the game archives (stock and DLC), e.g. all
+    /// "*gm_module_tbl.farc" archives, as (farc entry name, table bytes) pairs.
+    /// </summary>
+    public IEnumerable<(string Name, byte[] Bytes)> ArchiveTables(string farcSuffix)
+    {
+        var files = mFiles.Values.GroupBy(x => x.Entry).Select(x => x.First())
+            .Where(x => x.Entry.EndsWith(farcSuffix, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var file in files)
+        {
+            byte[] farcBytes;
+            using (var stream = file.Cpk.Open(file.Entry, EntryStreamMode.MemoryStream))
+            {
+                var memory = new MemoryStream();
+                stream.Source.Seek(0, SeekOrigin.Begin);
+                stream.Source.CopyTo(memory);
+                farcBytes = memory.ToArray();
+            }
+
+            foreach (var table in FarcTables(farcBytes))
+                yield return table;
+        }
+    }
+
+    /// <summary>The text tables inside a farc archive (DIVAFILE-wrapped ones decrypted); unreadable ones are skipped.</summary>
+    public static List<(string Name, byte[] Bytes)> FarcTables(byte[] farcBytes)
+    {
+        var tables = new List<(string, byte[])>();
+        try
+        {
+            using var farc = OpenFarc(Unwrap(farcBytes));
+            foreach (string name in farc.FileNames)
+            {
+                var bytes = ReadEntry(farc, name);
+                if (TextTable.LooksLikeText(bytes))
+                    tables.Add((name, bytes));
+            }
+        }
+        catch
+        {
+            // Not a readable archive: nothing to report.
+        }
+
+        return tables;
+    }
+
     internal string EntryOf(string romPath) => mFiles.TryGetValue(romPath, out var file) ? file.Entry : null;
 
     /// <summary>
