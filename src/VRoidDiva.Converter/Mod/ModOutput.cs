@@ -56,7 +56,7 @@ public sealed class AvatarManifest
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 1;
+    public const int ManifestVersion = 2; // 2: blend shape lip sync (morph/*.vdm)
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -187,8 +187,64 @@ public static class ModOutput
             manifest.Files.Add(skpRelative);
         }
 
+        if (result.LipSync && result.Morphs.Count > 0)
+        {
+            string morphRelative = MorphPath(manifest);
+            WriteMorphs(Path.Combine(modDirectory, morphRelative), manifest, result);
+            manifest.Files.Add(morphRelative);
+        }
+
         manifest.Objects = objectSet.Objects.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
         manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
+    }
+
+    public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
+
+    public const uint MorphMagic = 0x4D445256; // "VRDM"
+    public const int MorphVersion = 1;
+
+    /// <summary>
+    /// Writes the blend shape file VRoidDiva.dll reads (little endian):
+    /// "VRDM", version, item number, chara index, rest lip gap, rest lip width, mesh count, then per
+    /// mesh: vertex count, positions (float3 × count), morphed vertex count, morphed vertex indices,
+    /// and float3 deltas for A, I, U, E, O (each × morphed count).
+    /// </summary>
+    public static void WriteMorphs(string path, AvatarManifest manifest, ConvertResult result)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var writer = new BinaryWriter(File.Create(path));
+        writer.Write(MorphMagic);
+        writer.Write(MorphVersion);
+        writer.Write(manifest.ItemNumber);
+        writer.Write(Math.Max(0, Character.All.ToList().FindIndex(x => x.Name == manifest.Character)));
+        writer.Write(result.MouthRestGap);
+        writer.Write(result.MouthRestWidth);
+        writer.Write(result.Morphs.Count);
+
+        foreach (var morph in result.Morphs)
+        {
+            writer.Write(morph.Positions.Length);
+            foreach (var p in morph.Positions)
+            {
+                writer.Write(p.X);
+                writer.Write(p.Y);
+                writer.Write(p.Z);
+            }
+
+            writer.Write(morph.Vertices.Length);
+            foreach (int v in morph.Vertices)
+                writer.Write(v);
+
+            for (int k = 0; k < MorphMesh.VisemeCount; k++)
+            {
+                foreach (var d in morph.Deltas[k])
+                {
+                    writer.Write(d.X);
+                    writer.Write(d.Y);
+                    writer.Write(d.Z);
+                }
+            }
+        }
     }
 
     public static string ObjectSetFileName(AvatarManifest manifest) => $"{manifest.ObjectSetName.ToLowerInvariant()}_obj.bin";

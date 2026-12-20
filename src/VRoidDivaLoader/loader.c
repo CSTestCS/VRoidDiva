@@ -6,6 +6,13 @@
  * new or changed .vrm in the mod's "avatars" folder into a module and refreshes the mod's
  * databases. Unchanged avatars are skipped, so later starts take well under a second.
  * While a conversion runs, a small "Converting VRoid avatars..." window is shown.
+ *
+ * Lip sync: the converter writes each avatar's own mouth blend shapes (A, I, U, E, O) to
+ * morph\*.vdm. D3DInit() hooks ID3D11Device::CreateBuffer so the avatar's face vertex buffer is
+ * recognised when the game loads it (by its exact vertex positions) and created as an updatable
+ * buffer. OnFrame() reads the stock lip bones of every performer wearing an avatar (the game
+ * animates them from the song's mouth data), picks the matching blend shapes and rewrites the
+ * face vertices with them. The face is deformed only by the avatar's own blend shapes.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -15,10 +22,21 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#define COBJMACROS
+#define CINTERFACE
 #include <windows.h>
+#include <d3d11.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdarg.h>
 #include <wchar.h>
 
+#include "morph.h"
+
 static HMODULE g_module;
+static wchar_t g_mod_dir[MAX_PATH];
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
@@ -102,16 +120,16 @@ static HWND show_splash(void)
 
 static void run_converter(void)
 {
-    wchar_t mod_dir[MAX_PATH], game_dir[MAX_PATH], exe[MAX_PATH * 2], avatars[MAX_PATH * 2], cache[MAX_PATH * 2];
+    wchar_t *mod_dir = g_mod_dir;
+    wchar_t game_dir[MAX_PATH], exe[MAX_PATH * 2], avatars[MAX_PATH * 2], cache[MAX_PATH * 2];
     wchar_t command[MAX_PATH * 6];
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION process = {0};
     HWND splash = NULL;
     DWORD start;
 
-    if (!GetModuleFileNameW(g_module, mod_dir, MAX_PATH) || !GetModuleFileNameW(NULL, game_dir, MAX_PATH))
+    if (!mod_dir[0] || !GetModuleFileNameW(NULL, game_dir, MAX_PATH))
         return;
-    directory_of(mod_dir);
     directory_of(game_dir);
 
     _snwprintf(exe, MAX_PATH * 2, L"%s\\converter\\VRoidDivaConverter.exe", mod_dir);
@@ -167,7 +185,436 @@ static void run_converter(void)
     CloseHandle(process.hProcess);
 }
 
+/* ------------------------------------------------------------------ runtime log */
+
+static void runtime_log(const char *format, ...)
+{
+    static int lines;
+    wchar_t path[MAX_PATH * 2];
+    FILE *file;
+    va_list args;
+
+    if (lines++ > 500 || !g_mod_dir[0])
+        return;
+    _snwprintf(path, MAX_PATH * 2, L"%s\\VRoidDiva-runtime.log", g_mod_dir);
+    path[MAX_PATH * 2 - 1] = 0;
+    file = _wfopen(path, lines == 1 ? L"w" : L"a");
+    if (!file)
+        return;
+    va_start(args, format);
+    vfprintf(file, format, args);
+    va_end(args);
+    fputc('\n', file);
+    fclose(file);
+}
+
+/* ------------------------------------------------------------------ blend shape files */
+
+static vrd_avatar *g_avatars;
+static int g_avatar_count;
+
+static void load_morphs(void)
+{
+    wchar_t search[MAX_PATH * 2], path[MAX_PATH * 2];
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+    int capacity = 0;
+
+    _snwprintf(search, MAX_PATH * 2, L"%s\\morph\\*.vdm", g_mod_dir);
+    search[MAX_PATH * 2 - 1] = 0;
+    find = FindFirstFileW(search, &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+
+    do
+    {
+        HANDLE file;
+        DWORD size, read = 0;
+        void *bytes;
+
+        _snwprintf(path, MAX_PATH * 2, L"%s\\morph\\%s", g_mod_dir, data.cFileName);
+        path[MAX_PATH * 2 - 1] = 0;
+        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (file == INVALID_HANDLE_VALUE)
+            continue;
+        size = GetFileSize(file, NULL);
+        bytes = size != INVALID_FILE_SIZE && size > 0 ? malloc(size) : NULL;
+        if (bytes && ReadFile(file, bytes, size, &read, NULL) && read == size)
+        {
+            if (g_avatar_count == capacity)
+            {
+                vrd_avatar *grown;
+                capacity = capacity ? capacity * 2 : 8;
+                grown = (vrd_avatar *)realloc(g_avatars, capacity * sizeof(vrd_avatar));
+                if (!grown)
+                {
+                    free(bytes);
+                    CloseHandle(file);
+                    break;
+                }
+                g_avatars = grown;
+            }
+            if (vrd_load(bytes, size, &g_avatars[g_avatar_count]) == 0)
+            {
+                runtime_log("loaded %ls: item %d, %u meshes with mouth blend shapes", data.cFileName,
+                            g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count);
+                g_avatar_count++;
+            }
+            else
+                runtime_log("could not read %ls", data.cFileName);
+        }
+        free(bytes);
+        CloseHandle(file);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+}
+
+/* ------------------------------------------------------------------ morphed vertex buffers */
+
+typedef struct tracked_buffer
+{
+    ID3D11Buffer *buffer;
+    vrd_match match;
+    size_t begin, end;
+    uint8_t *original;
+    uint8_t *scratch;
+    float applied[VRD_VISEMES];
+} tracked_buffer;
+
+static CRITICAL_SECTION g_lock;
+static tracked_buffer *g_buffers;
+static int g_buffer_count, g_buffer_capacity;
+static ID3D11DeviceContext *g_context;
+
+typedef HRESULT(STDMETHODCALLTYPE *create_buffer_fn)(ID3D11Device *, const D3D11_BUFFER_DESC *,
+                                                     const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
+static create_buffer_fn g_create_buffer;
+
+static void track(ID3D11Buffer *buffer, const vrd_match *match, const void *initial)
+{
+    tracked_buffer *t;
+    size_t begin, end;
+
+    vrd_range(match, &begin, &end);
+    EnterCriticalSection(&g_lock);
+    if (g_buffer_count == g_buffer_capacity)
+    {
+        int capacity = g_buffer_capacity ? g_buffer_capacity * 2 : 8;
+        tracked_buffer *grown = (tracked_buffer *)realloc(g_buffers, capacity * sizeof(tracked_buffer));
+        if (!grown)
+        {
+            LeaveCriticalSection(&g_lock);
+            return;
+        }
+        g_buffers = grown;
+        g_buffer_capacity = capacity;
+    }
+
+    t = &g_buffers[g_buffer_count];
+    memset(t, 0, sizeof(*t));
+    t->original = (uint8_t *)malloc(end - begin);
+    t->scratch = (uint8_t *)malloc(end - begin);
+    if (!t->original || !t->scratch)
+    {
+        free(t->original);
+        free(t->scratch);
+        LeaveCriticalSection(&g_lock);
+        return;
+    }
+    memcpy(t->original, (const uint8_t *)initial + begin, end - begin);
+    t->buffer = buffer;
+    ID3D11Buffer_AddRef(buffer);
+    t->match = *match;
+    t->begin = begin;
+    t->end = end;
+    g_buffer_count++;
+    LeaveCriticalSection(&g_lock);
+}
+
+static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc,
+                                                    const D3D11_SUBRESOURCE_DATA *initial, ID3D11Buffer **buffer)
+{
+    vrd_match match;
+    D3D11_BUFFER_DESC changed;
+    HRESULT result;
+
+    if (g_avatar_count == 0 || !desc || !initial || !initial->pSysMem || !buffer ||
+        !(desc->BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc->Usage == D3D11_USAGE_DYNAMIC ||
+        desc->Usage == D3D11_USAGE_STAGING ||
+        !vrd_find(g_avatars, g_avatar_count, initial->pSysMem, desc->ByteWidth, &match))
+        return g_create_buffer(device, desc, initial, buffer);
+
+    /* Our face mesh: create it updatable so its blend shapes can be applied every frame. */
+    changed = *desc;
+    changed.Usage = D3D11_USAGE_DEFAULT;
+    changed.CPUAccessFlags = 0;
+    result = g_create_buffer(device, &changed, initial, buffer);
+    if (FAILED(result))
+        return g_create_buffer(device, desc, initial, buffer);
+
+    track(*buffer, &match, initial->pSysMem);
+    runtime_log("face mesh of item %d found in a vertex buffer (%u vertices, stride %u)", match.avatar->item_number,
+                match.mesh->vertex_count, (unsigned)match.stride);
+    return result;
+}
+
+/* ------------------------------------------------------------------ game state (Mega Mix+ 1.03) */
+
+#define GAME_IMAGE_BASE 0x140000000ull
+#define ROB_CHARA_ARRAY 0x14175D750ull
+#define ROB_CHARA_SIZE 0x8118
+#define ROB_CHARA_COUNT 6
+#define ROB_CHARA_INDEX 0x10
+#define ROB_BONE_DATA 0x28
+#define ROB_ITEM_COS 0x40 /* rob_chara_item_cos_data.cos.arr[25]: item numbers worn */
+#define ROB_ITEM_COS_COUNT 25
+#define ROB_DATA_FLAGS 0x440 /* rob_chara_data.field_0, bit 0: visible */
+#define FN_ROB_CHARA_GET_BONE_DATA_MAT 0x1404E2330ull
+
+/* mot_bone_index */
+#define BONE_TL_KUTI_D_WJ 0x25
+#define BONE_TL_KUTI_L_WJ 0x2F
+#define BONE_TL_KUTI_R_WJ 0x35
+#define BONE_TL_KUTI_U_WJ 0x37
+
+typedef const float *(__fastcall *get_bone_mat_fn)(void *rob, int bone);
+
+static uintptr_t g_base;
+static int g_game_ok = -1;
+static get_bone_mat_fn g_get_bone_mat;
+
+static int read_memory(uintptr_t address, void *out, size_t size)
+{
+    SIZE_T done = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)address, out, size, &done) && done == size;
+}
+
+static uintptr_t game_address(unsigned long long address)
+{
+    return g_base + (uintptr_t)(address - GAME_IMAGE_BASE);
+}
+
+static int check_game(void)
+{
+    MEMORY_BASIC_INFORMATION info;
+    int i;
+
+    if (g_game_ok >= 0)
+        return g_game_ok;
+
+    g_base = (uintptr_t)GetModuleHandleW(NULL);
+    g_game_ok = 0;
+    g_get_bone_mat = (get_bone_mat_fn)game_address(FN_ROB_CHARA_GET_BONE_DATA_MAT);
+
+    if (!VirtualQuery((LPCVOID)g_get_bone_mat, &info, sizeof(info)) ||
+        !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+    {
+        runtime_log("lip sync disabled: this game version is not supported");
+        return 0;
+    }
+
+    for (i = 0; i < ROB_CHARA_COUNT; i++)
+    {
+        int32_t chara;
+        if (!read_memory(game_address(ROB_CHARA_ARRAY) + i * ROB_CHARA_SIZE + ROB_CHARA_INDEX, &chara, 4) ||
+            chara < -1 || chara > 9)
+        {
+            runtime_log("lip sync disabled: this game version is not supported (performer %d)", i);
+            return 0;
+        }
+    }
+
+    g_game_ok = 1;
+    return 1;
+}
+
+static int bone_position(void *rob, int bone, float out[3])
+{
+    const float *m = g_get_bone_mat(rob, bone);
+    float v[16];
+    if (!m || !read_memory((uintptr_t)m, v, sizeof(v)))
+        return 0;
+
+    /* Row-vector matrices keep the translation in the last row, column-vector ones in the last column. */
+    if (v[3] == 0 && v[7] == 0 && v[11] == 0)
+    {
+        out[0] = v[12];
+        out[1] = v[13];
+        out[2] = v[14];
+    }
+    else
+    {
+        out[0] = v[3];
+        out[1] = v[7];
+        out[2] = v[11];
+    }
+    return 1;
+}
+
+static float distance3(const float a[3], const float b[3])
+{
+    float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrtf(x * x + y * y + z * z);
+}
+
+static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
+{
+    uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)index * ROB_CHARA_SIZE;
+    int32_t chara, items[ROB_ITEM_COS_COUNT];
+    uint8_t flags;
+    void *bone_data;
+    float upper[3], lower[3], left[3], right[3];
+    int i, wears = 0;
+
+    if (!read_memory(rob + ROB_CHARA_INDEX, &chara, 4) || chara != avatar->chara_index ||
+        !read_memory(rob + ROB_DATA_FLAGS, &flags, 1) || !(flags & 1) ||
+        !read_memory(rob + ROB_BONE_DATA, &bone_data, sizeof(bone_data)) || !bone_data ||
+        !read_memory(rob + ROB_ITEM_COS, items, sizeof(items)))
+        return 0;
+
+    for (i = 0; i < ROB_ITEM_COS_COUNT; i++)
+        wears |= items[i] == avatar->item_number;
+    if (!wears)
+        return 0;
+
+    if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||
+        !bone_position((void *)rob, BONE_TL_KUTI_L_WJ, left) || !bone_position((void *)rob, BONE_TL_KUTI_R_WJ, right))
+        return 0;
+
+    *gap = distance3(upper, lower);
+    *width = distance3(left, right);
+    return 1;
+}
+
+static void update_mouths(float dt)
+{
+    int a, i, k;
+    for (a = 0; a < g_avatar_count; a++)
+    {
+        vrd_avatar *avatar = &g_avatars[a];
+        float gap, width;
+        int found = 0;
+
+        for (i = 0; i < ROB_CHARA_COUNT && !found; i++)
+        {
+            if (performer_mouth(i, avatar, &gap, &width))
+            {
+                vrd_mouth_update(avatar, gap, width, avatar->target);
+                found = 1;
+            }
+        }
+
+        if (!found)
+        {
+            /* Off stage: relax the mouth and recalibrate for the next song. */
+            avatar->mouth.initialized = 0;
+            for (k = 0; k < VRD_VISEMES; k++)
+                avatar->target[k] = 0;
+        }
+        if (found && !avatar->on_stage)
+            runtime_log("item %d is on stage, lip sync running", avatar->item_number);
+        avatar->on_stage = found;
+        vrd_smooth(avatar->weights, avatar->target, dt);
+    }
+}
+
+static void update_buffers(void)
+{
+    int b, k;
+
+    EnterCriticalSection(&g_lock);
+    for (b = 0; b < g_buffer_count; b++)
+    {
+        tracked_buffer *t = &g_buffers[b];
+        const float *weights = t->match.avatar->weights;
+        float change = 0;
+        ULONG references;
+
+        /* The game released its object: drop ours too. */
+        ID3D11Buffer_AddRef(t->buffer);
+        references = ID3D11Buffer_Release(t->buffer);
+        if (references <= 1)
+        {
+            ID3D11Buffer_Release(t->buffer);
+            free(t->original);
+            free(t->scratch);
+            g_buffers[b] = g_buffers[--g_buffer_count];
+            b--;
+            continue;
+        }
+
+        for (k = 0; k < VRD_VISEMES; k++)
+            change += fabsf(weights[k] - t->applied[k]);
+        if (change < 0.002f)
+            continue;
+
+        {
+            D3D11_BOX box;
+            vrd_apply(&t->match, t->original, t->scratch, weights);
+            box.left = (UINT)t->begin;
+            box.right = (UINT)t->end;
+            box.top = 0;
+            box.bottom = 1;
+            box.front = 0;
+            box.back = 1;
+            ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)t->buffer, 0, &box, t->scratch, 0, 0);
+            memcpy(t->applied, weights, sizeof(t->applied));
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+__declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *device, ID3D11DeviceContext *context)
+{
+    void **vtable;
+    DWORD protect;
+    (void)swap_chain;
+
+    if (g_avatar_count == 0 || !device || !context || g_create_buffer)
+        return;
+
+    g_context = context;
+    ID3D11DeviceContext_AddRef(context);
+
+    /* ID3D11Device::CreateBuffer is the fourth vtable entry (after IUnknown). */
+    vtable = *(void ***)device;
+    if (!VirtualProtect(&vtable[3], sizeof(void *), PAGE_EXECUTE_READWRITE, &protect))
+        return;
+    g_create_buffer = (create_buffer_fn)vtable[3];
+    vtable[3] = (void *)hook_create_buffer;
+    VirtualProtect(&vtable[3], sizeof(void *), protect, &protect);
+    runtime_log("lip sync ready for %d avatar(s)", g_avatar_count);
+}
+
+__declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
+{
+    static LARGE_INTEGER frequency, last;
+    LARGE_INTEGER now;
+    float dt;
+    (void)swap_chain;
+
+    if (g_avatar_count == 0 || !g_context || !check_game())
+        return;
+
+    QueryPerformanceCounter(&now);
+    if (!frequency.QuadPart)
+        QueryPerformanceFrequency(&frequency);
+    dt = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)frequency.QuadPart) : 0.016f;
+    last = now;
+
+    update_mouths(dt);
+    if (g_buffer_count > 0)
+        update_buffers();
+}
+
 __declspec(dllexport) void Init(void)
 {
+    InitializeCriticalSection(&g_lock);
+    if (GetModuleFileNameW(g_module, g_mod_dir, MAX_PATH))
+        directory_of(g_mod_dir);
+    else
+        g_mod_dir[0] = 0;
+
     run_converter();
+    load_morphs();
 }

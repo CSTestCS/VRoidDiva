@@ -24,7 +24,12 @@ jobs:
       - name: Test
         env:
           VROIDDIVA_SAMPLES: ${{ github.workspace }}/samples
+          VROIDDIVA_MORPH_OUT: ${{ github.workspace }}/morph
         run: dotnet test tests/VRoidDiva.Tests -c Release
+      - name: Test lip sync runtime
+        run: |
+          gcc -O2 -Wall -Werror -I src/VRoidDivaLoader -o morph_test tests/native/morph_test.c src/VRoidDivaLoader/morph.c -lm
+          ./morph_test morph/*.vdm
       - name: Package
         run: build/package.sh
       - uses: actions/upload-artifact@v4

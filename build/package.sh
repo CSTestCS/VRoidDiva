@@ -10,7 +10,7 @@ rm -rf "$root/artifacts"
 mkdir -p "$out/converter" "$out/avatars" "$root/release"
 
 x86_64-w64-mingw32-gcc -O2 -Wall -shared -static -s \
-    -o "$out/VRoidDiva.dll" "$root/src/VRoidDivaLoader/loader.c" -luser32 -lgdi32
+    -o "$out/VRoidDiva.dll" "$root/src/VRoidDivaLoader/loader.c" "$root/src/VRoidDivaLoader/morph.c" -luser32 -lgdi32
 
 dotnet publish "$root/src/VRoidDiva.Converter" -c Release -r win-x64 --self-contained \
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \

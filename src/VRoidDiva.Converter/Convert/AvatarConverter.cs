@@ -22,7 +22,7 @@ public sealed class ConvertOptions
     public string ObjectSetName; // e.g. MIKITM8123
     public int MaxTextureSize = 2048;
 
-    /// <summary>Multiplies the jaw weights solved from the "A" blend shape (0 disables lip sync).</summary>
+    /// <summary>Multiplies the avatar's mouth blend shapes when the game applies them (0 disables lip sync).</summary>
     public float LipSyncStrength = 1.0f;
 }
 
@@ -38,7 +38,31 @@ public sealed class ConvertResult
     public int MappedBones;
     public int OsageChains;
     public bool LipSync;
+
+    /// <summary>The avatar's A/I/U/E/O mouth blend shapes per DIVA mesh, applied at runtime by VRoidDiva.dll.</summary>
+    public List<MorphMesh> Morphs = new();
+
+    /// <summary>Stock lip bones at bind pose (mouth closed): upper-lower lip gap and corner-to-corner width.</summary>
+    public float MouthRestGap;
+    public float MouthRestWidth;
+
     public List<string> Notes = new();
+}
+
+/// <summary>
+/// The blend shape data of one DIVA mesh. Positions are exactly what the object file holds (bind
+/// space), so the runtime can recognise the mesh's vertex buffer, and Deltas[viseme][k] is the
+/// displacement of vertex Vertices[k] for viseme A, I, U, E, O.
+/// </summary>
+public sealed class MorphMesh
+{
+    public const int VisemeCount = 5;
+    public static readonly string[] Visemes = { "aa", "ih", "ou", "ee", "oh" };
+
+    public string Name;
+    public Vector3[] Positions;
+    public int[] Vertices;
+    public Vector3[][] Deltas;
 }
 
 /// <summary>
@@ -55,9 +79,10 @@ public sealed class ConvertResult
 /// parameters derived from the VRM spring settings and the stock character's own hair
 /// parameters. VRM colliders become osage collisions.
 ///
-/// Lip sync: a jaw EX node copies the stock jaw bone (which the game drives from the song's
-/// lip sync data). Its skin weights are solved from the avatar's own "A" mouth blend shape,
-/// so the mouth opens the way the avatar's blend shape does.
+/// Lip sync: the avatar's own mouth blend shapes (A, I, U, E, O) are exported next to the object.
+/// VRoidDiva.dll morphs the face mesh with them every frame, choosing the shape and its timing
+/// from the stock character's lip bones, which the game animates from the song's mouth data.
+/// No bone is added to the face.
 /// </summary>
 public sealed class AvatarConverter
 {
@@ -99,9 +124,8 @@ public sealed class AvatarConverter
     private readonly List<OsageBlock> mOsageBlocks = new();
     private readonly List<OsageSkinParameter> mOsageParameters = new();
 
-    // Lip sync: per primitive, per vertex jaw weight.
-    private ExBone mJaw;
-    private readonly Dictionary<VrmPrimitive, float[]> mJawWeights = new();
+    // Lip sync: per primitive, [viseme][vertex] displacement in DIVA space (null entries: none).
+    private readonly Dictionary<VrmPrimitive, Vector3[][]> mVisemeDeltas = new();
 
     public AvatarConverter(VrmModel model, GameData game, ConvertOptions options, Action<string> log = null)
     {
@@ -600,200 +624,89 @@ public sealed class AvatarConverter
 
     private void BuildLipSync()
     {
-        int headNode = mModel.Human("head");
-        if (!mExByNode.TryGetValue(headNode, out var head))
-            return;
-
         if (mOptions.LipSyncStrength <= 0)
         {
             mResult.Notes.Add("Lip sync is turned off in the avatar's settings.");
             return;
         }
 
-        string jawSource = PickSource("jaw");
-        if (jawSource == null)
-        {
-            mResult.Notes.Add("The stock skeleton has no jaw bone; lip sync is disabled.");
-            return;
-        }
-
-        if (!mModel.Expressions.TryGetValue("aa", out var binds) || binds.Count == 0)
+        if (!mModel.Expressions.TryGetValue("aa", out var aBinds) || aBinds.Count == 0)
         {
             mResult.Notes.Add("The avatar has no 'A' mouth blend shape; lip sync is disabled.");
             return;
         }
 
-        // Rest-pose displacement of the "A" blend shape, in DIVA space, per primitive.
-        var displacement = new Dictionary<VrmPrimitive, Vector3[]>();
+        // Shapes the avatar lacks fall back to a partly opened 'A'.
+        var fallbackScale = new Dictionary<string, float> { ["ih"] = 0.3f, ["ou"] = 0.4f, ["ee"] = 0.6f, ["oh"] = 0.8f };
+        var missing = new List<string>();
+        int moved = 0;
+
         foreach (var primitive in mModel.Primitives)
         {
-            Vector3[] total = null;
-            foreach (var bind in binds.Where(x => x.Mesh == primitive.Mesh && x.MorphIndex < primitive.MorphDeltas.Count))
+            var perViseme = new Vector3[MorphMesh.VisemeCount][];
+            bool any = false;
+
+            for (int i = 0; i < MorphMesh.VisemeCount; i++)
             {
-                total ??= new Vector3[primitive.Positions.Length];
-                var deltas = primitive.MorphDeltas[bind.MorphIndex];
-                for (int v = 0; v < total.Length; v++)
-                    total[v] += ToDivaDirection(deltas[v]) * bind.Weight;
+                string viseme = MorphMesh.Visemes[i];
+                float scale = mOptions.LipSyncStrength;
+                if (!mModel.Expressions.TryGetValue(viseme, out var binds) || binds.Count == 0)
+                {
+                    binds = aBinds;
+                    scale *= fallbackScale[viseme];
+                    if (primitive == mModel.Primitives[0])
+                        missing.Add(viseme);
+                }
+
+                Vector3[] total = null;
+                foreach (var bind in binds.Where(x => x.Mesh == primitive.Mesh && x.MorphIndex < primitive.MorphDeltas.Count))
+                {
+                    total ??= new Vector3[primitive.Positions.Length];
+                    var deltas = primitive.MorphDeltas[bind.MorphIndex];
+                    for (int v = 0; v < total.Length; v++)
+                        total[v] += ToDivaDirection(deltas[v]) * (bind.Weight * scale);
+                }
+
+                if (total != null && total.Any(x => x.LengthSquared() > 1e-12f))
+                {
+                    perViseme[i] = total;
+                    any = true;
+                }
             }
 
-            if (total != null)
-                displacement[primitive] = total;
+            if (!any)
+                continue;
+
+            mVisemeDeltas[primitive] = perViseme;
+            for (int v = 0; v < primitive.Positions.Length; v++)
+            {
+                if (perViseme.Any(x => x != null && x[v].LengthSquared() > 1e-12f))
+                    moved++;
+            }
         }
 
-        float max = displacement.Values.SelectMany(x => x).Select(x => x.Length()).DefaultIfEmpty(0).Max();
-        if (max < 1e-5f)
+        if (mVisemeDeltas.Count == 0)
         {
-            mResult.Notes.Add("The avatar's 'A' blend shape does not move any vertex; lip sync is disabled.");
+            mResult.Notes.Add("The avatar's mouth blend shapes do not move any vertex; lip sync is disabled.");
             return;
         }
 
-        // Fit a rotation about the left-right (X) axis to the vertices that move most (the chin):
-        //   d.y = -θ (v.z - c.z),  d.z = θ (v.y - c.y)  → linear in (θ, θc.z, θc.y).
-        var ata = new double[3, 3];
-        var atb = new double[3];
-        var chin = Vector3.Zero;
-        int chinCount = 0;
+        if (missing.Count > 0)
+            mResult.Notes.Add($"The avatar has no {string.Join("/", missing.Select(x => x.ToUpperInvariant()))} " +
+                              "blend shape; a partly opened 'A' is used for it.");
 
-        foreach (var (primitive, deltas) in displacement)
-        {
-            for (int v = 0; v < deltas.Length; v++)
-            {
-                if (deltas[v].Length() < 0.6f * max)
-                    continue;
-
-                var p = ToDiva(primitive.Positions[v]);
-                chin += p;
-                chinCount++;
-                Accumulate(new double[] { -p.Z, 1, 0 }, deltas[v].Y);
-                Accumulate(new double[] { p.Y, 0, -1 }, deltas[v].Z);
-            }
-        }
-
-        void Accumulate(double[] row, double value)
-        {
-            for (int i = 0; i < 3; i++)
-            {
-                atb[i] += row[i] * value;
-                for (int j = 0; j < 3; j++)
-                    ata[i, j] += row[i] * row[j];
-            }
-        }
-
-        chin /= Math.Max(1, chinCount);
-        var solution = Solve3(ata, atb);
-        Vector3 pivot;
-        float theta;
-
-        if (solution != null && Math.Abs(solution[0]) > 1e-3)
-        {
-            theta = (float)solution[0];
-            pivot = new Vector3(head.Position.X, (float)(solution[2] / solution[0]), (float)(solution[1] / solution[0]));
-        }
-        else
-        {
-            pivot = new Vector3(head.Position.X, chin.Y + 0.035f * mResult.Scale, (chin.Z + head.Position.Z) * 0.5f);
-            theta = 0;
-        }
-
-        // The pivot must sit inside the head, between the chin and the head joint.
-        float headSize = Math.Max(0.05f, Vector3.Distance(head.Position, chin));
-        if (theta == 0 || Vector3.Distance(pivot, head.Position) > 2.0f * headSize || Vector3.Distance(pivot, chin) < 0.01f)
-        {
-            pivot = new Vector3(head.Position.X, chin.Y + 0.035f * mResult.Scale, (chin.Z + head.Position.Z) * 0.5f);
-            var arm = chin - pivot;
-            var unit = Vector3.Cross(Vector3.UnitX, arm);
-            float chinDelta = displacement.Values.SelectMany(x => x).Where(x => x.Length() >= 0.6f * max)
-                .Select(x => Vector3.Dot(x, Vector3.Normalize(unit))).DefaultIfEmpty(max).Average();
-            theta = chinDelta / Math.Max(1e-4f, unit.Length());
-        }
-
-        // Per-vertex jaw weight: how much of the full rotation reproduces the blend shape there.
-        int moved = 0;
-        foreach (var (primitive, deltas) in displacement)
-        {
-            var weights = new float[deltas.Length];
-            for (int v = 0; v < deltas.Length; v++)
-            {
-                if (deltas[v].Length() < 0.02f * max)
-                    continue;
-
-                var u = theta * Vector3.Cross(Vector3.UnitX, ToDiva(primitive.Positions[v]) - pivot);
-                float uu = u.LengthSquared();
-                if (uu < 1e-12f)
-                    continue;
-
-                weights[v] = Math.Clamp(Vector3.Dot(deltas[v], u) / uu * mOptions.LipSyncStrength, 0, 1);
-                if (weights[v] > 0.01f)
-                    moved++;
-            }
-
-            mJawWeights[primitive] = weights;
-        }
-
-        var reference = Ref(jawSource);
-        if (!reference.IsEx)
-            mRealBones.Add(jawSource);
-
-        mJaw = AddEx(new ExBone
-        {
-            Name = "vrd_jaw",
-            ParentName = head.Name,
-            Position = pivot,
-            Rotation = reference.Rotation,
-            Block = new ConstraintBlock
-            {
-                Name = "vrd_jaw",
-                ParentName = head.Name,
-                Coupling = Coupling.Rigid,
-                SourceNodeName = jawSource,
-                Data = new OrientationConstraintData { Offset = Vector3.Zero },
-                Position = Vector3.Transform(pivot - head.Position, Quaternion.Inverse(head.Rotation)),
-                Rotation = Vector3.Zero,
-                Scale = Vector3.One
-            }
-        });
+        // The stock lip bones at bind pose tell the runtime what a closed mouth looks like.
+        var upper = Ref("tl_kuti_u_wj");
+        var lower = Ref("tl_kuti_d_wj");
+        var left = Ref("tl_kuti_l_wj");
+        var right = Ref("tl_kuti_r_wj");
+        if (upper != null && lower != null)
+            mResult.MouthRestGap = Vector3.Distance(upper.Position, lower.Position);
+        if (left != null && right != null)
+            mResult.MouthRestWidth = Vector3.Distance(left.Position, right.Position);
 
         mResult.LipSync = true;
-        mLog($"Lip sync: jaw follows {jawSource}, {moved} vertices weighted from the 'A' blend shape " +
-             $"(opening {theta * 180 / MathF.PI:F1}° at full A)");
-    }
-
-    private static double[] Solve3(double[,] a, double[] b)
-    {
-        var m = new double[3, 4];
-        for (int i = 0; i < 3; i++)
-        {
-            for (int j = 0; j < 3; j++)
-                m[i, j] = a[i, j];
-            m[i, 3] = b[i];
-        }
-
-        for (int col = 0; col < 3; col++)
-        {
-            int pivot = col;
-            for (int row = col + 1; row < 3; row++)
-            {
-                if (Math.Abs(m[row, col]) > Math.Abs(m[pivot, col]))
-                    pivot = row;
-            }
-
-            if (Math.Abs(m[pivot, col]) < 1e-12)
-                return null;
-
-            for (int j = 0; j < 4; j++)
-                (m[col, j], m[pivot, j]) = (m[pivot, j], m[col, j]);
-
-            for (int row = 0; row < 3; row++)
-            {
-                if (row == col)
-                    continue;
-                double factor = m[row, col] / m[col, col];
-                for (int j = 0; j < 4; j++)
-                    m[row, j] -= factor * m[col, j];
-            }
-        }
-
-        return new[] { m[0, 3] / m[0, 0], m[1, 3] / m[1, 1], m[2, 3] / m[2, 2] };
+        mLog($"Lip sync: {moved} vertices use the avatar's own A/I/U/E/O blend shapes");
     }
 
     // ------------------------------------------------------------------ object building
@@ -910,7 +823,7 @@ public sealed class AvatarConverter
 
         // Final influences per vertex (skin bone index, weight), max 4.
         var influences = new (int Bone, float Weight)[count][];
-        mJawWeights.TryGetValue(primitive, out var jawWeights);
+        mVisemeDeltas.TryGetValue(primitive, out var visemeDeltas);
 
         for (int v = 0; v < count; v++)
         {
@@ -927,15 +840,6 @@ public sealed class AvatarConverter
 
             if (list.Count == 0)
                 list[boneIndices[BoneFor(mModel.Human("hips"))]] = 1;
-
-            float jaw = jawWeights?[v] ?? 0;
-            if (jaw > 0.001f && mJaw != null)
-            {
-                foreach (int key in list.Keys.ToList())
-                    list[key] *= 1 - jaw;
-                int jawBone = boneIndices[mJaw.Name];
-                list[jawBone] = list.GetValueOrDefault(jawBone) + jaw;
-            }
 
             var top = list.OrderByDescending(x => x.Value).Take(4).ToArray();
             float sum = top.Sum(x => x.Value);
@@ -1040,6 +944,9 @@ public sealed class AvatarConverter
                 mesh.BlendIndices[i] = new Vector4Int(b[0], b[1], b[2], b[3]);
             }
 
+            if (visemeDeltas != null)
+                AddMorphMesh(mesh, vertexOrder, visemeDeltas);
+
             mesh.SubMeshes.Add(new SubMesh
             {
                 MaterialIndex = materialIndex,
@@ -1053,6 +960,39 @@ public sealed class AvatarConverter
             yield return mesh;
             part++;
         }
+    }
+
+    private void AddMorphMesh(Mesh mesh, List<uint> vertexOrder, Vector3[][] visemeDeltas)
+    {
+        var vertices = new List<int>();
+        for (int i = 0; i < vertexOrder.Count; i++)
+        {
+            uint v = vertexOrder[i];
+            if (visemeDeltas.Any(x => x != null && x[v].LengthSquared() > 1e-12f))
+                vertices.Add(i);
+        }
+
+        if (vertices.Count == 0)
+            return;
+
+        var morph = new MorphMesh
+        {
+            Name = mesh.Name,
+            Positions = mesh.Positions,
+            Vertices = vertices.ToArray(),
+            Deltas = new Vector3[MorphMesh.VisemeCount][]
+        };
+
+        for (int k = 0; k < MorphMesh.VisemeCount; k++)
+        {
+            morph.Deltas[k] = new Vector3[vertices.Count];
+            if (visemeDeltas[k] == null)
+                continue;
+            for (int j = 0; j < vertices.Count; j++)
+                morph.Deltas[k][j] = visemeDeltas[k][vertexOrder[vertices[j]]];
+        }
+
+        mResult.Morphs.Add(morph);
     }
 
     private Material CreateMaterial(VrmMaterial source, TextureSet textureSet, Dictionary<(int, Vector4), Texture> cache)

@@ -28,7 +28,7 @@ Put a text file with the same name next to the model (`Sakura.txt` next to `Saku
 ```
 name = Sakura (Summer)   # module name shown in the game
 character = RIN          # MIKU (default), RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO
-lip_sync = 1.0           # mouth opening strength; 0 or off disables lip sync
+lip_sync = 1.0           # strength of the mouth blend shapes; 0 or off disables lip sync
 texture_size = 2048      # largest texture size; 1024 saves memory
 ```
 
@@ -49,11 +49,14 @@ data is included in the mod.
   physics chains ("osage"). Stiffness and drag come from the avatar's spring settings,
   layered over the character's stock hair parameters, and the avatar's spring colliders
   become physics collisions, so hair stays out of the head and body.
-- **Lip sync from the avatar's own blend shapes.** The game drives lip sync by opening
-  the character's jaw. The mod adds a jaw to the avatar that follows the game's jaw. How
-  much each vertex of the face follows it is solved from the avatar's own **"A" mouth blend
-  shape**, including the hinge point, so the mouth opens the way the avatar's VRoid
-  mouth does.
+- **Lip sync with the avatar's own blend shapes.** The face is deformed only by the
+  avatar's VRoid mouth blend shapes **A, I, U, E and O**. No bones are added to the face.
+  The game still animates the character's hidden lip bones from each song's mouth data.
+  Every frame, `VRoidDiva.dll` reads those lip bones and works out which shape to show
+  and when. How far the lips are apart gives the opening; how far the mouth corners are
+  apart tells wide shapes (I, E) from rounded ones (U, O). The DLL then blends the
+  matching blend shapes into the avatar's face mesh on the GPU. If an avatar lacks one of
+  the shapes, a partly opened A is used in its place.
 - **Materials and textures.** Base color textures (with transparency for hair tips,
   eyelashes and similar) are converted to the game's compressed texture format.
 
@@ -69,10 +72,14 @@ The module replaces the whole default costume, so none of Miku's own body shows 
   right places. The simulation follows the game's documented node types, but it has not
   been checked frame by frame against the real game. If something looks wrong in game,
   please open an issue and attach `mods\VRoidDiva\VRoidDiva.log`.
-- **Mouth shapes.** The game's lip sync is jaw-driven, so the avatar's mouth opens and
-  closes but does not form distinct "I/U/E/O" shapes. Blinking and facial expressions
-  (smile, angry…) are not converted, because the game drives these with face bones that
-  VRoid avatars don't have.
+- **Lip sync depends on the game version.** It reads the game's performers at fixed
+  addresses for Mega Mix+ version 1.03, the current Steam version. On any other version, lip
+  sync turns itself off (see `VRoidDiva-runtime.log`) and the rest of the mod still works.
+  The rules that map lip bone positions to A/I/U/E/O shapes are tuned estimates. They have
+  not been tuned against the real game, which makes them the part most likely to need
+  adjusting.
+- **Blinking and facial expressions** (smile, angry…) are not converted yet. Only the
+  mouth uses blend shapes.
 - **Shading.** VRoid's MToon toon shading (outlines, shade color, rim light) is replaced
   by the game's standard cloth and skin shaders using the avatar's base color textures.
 - **Feet.** Each joint follows the game's rotations at the avatar's own lengths, so an
@@ -86,7 +93,13 @@ The module replaces the whole default costume, so none of Miku's own body shows 
 The mod has two parts:
 
 - `src/VRoidDivaLoader/loader.c` builds `VRoidDiva.dll`, which DIVA Mod Loader loads.
-  Its `Init` runs the converter before the game reads its databases.
+  Its `Init` runs the converter before the game reads its databases. For lip sync, `D3DInit`
+  hooks `ID3D11Device::CreateBuffer`. The hook recognises each avatar's face vertex buffer
+  by its exact vertex positions and creates it as an updatable buffer. `OnFrame` then
+  reads each performer's lip bones and rewrites the face vertices with the blended
+  blend shapes. The converter writes the blend shapes to `morph/*.vdm`.
+  `src/VRoidDivaLoader/morph.c` holds the platform-independent part, which is tested by
+  `tests/native/morph_test.c`.
 - `src/VRoidDiva.Converter` is the C# converter (`VRoidDivaConverter.exe`, self-contained),
   built on [MikuMikuLibrary](https://github.com/blueskythlikesclouds/MikuMikuLibrary), which
   is included as a git submodule. It writes DIVA Mod Loader `mod_` databases (object and
@@ -96,6 +109,7 @@ The mod has two parts:
 ```sh
 git clone --recurse-submodules https://github.com/CSTestCS/VRoidDiva
 dotnet test tests/VRoidDiva.Tests          # set VROIDDIVA_SAMPLES to a folder of .vrm files
+cc -I src/VRoidDivaLoader tests/native/morph_test.c src/VRoidDivaLoader/morph.c -lm -o morph_test && ./morph_test
 build/package.sh                           # needs x86_64-w64-mingw32-gcc; writes release/VRoidDiva.zip
 ```
 

@@ -19,8 +19,8 @@ MyAvatar.vrm, containing any of these lines:
     name = My Avatar          the module name shown in the game
     character = MIKU          which character the module belongs to:
                               MIKU, RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO
-    lip_sync = 1.0            mouth opening strength (0 or "off" disables lip sync,
-                              0.5 = half as wide, 2 = twice as wide)
+    lip_sync = 1.0            strength of the avatar's mouth blend shapes during songs
+                              (0 or "off" disables lip sync, 0.5 = half, 2 = double)
     texture_size = 2048       largest texture size (use 1024 to save memory)
 
 Changes take effect at the next game start.

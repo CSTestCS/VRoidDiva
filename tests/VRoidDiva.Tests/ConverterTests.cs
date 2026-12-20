@@ -169,15 +169,33 @@ public class ConverterTests
 
     [Theory]
     [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
-    public void JawOpeningReproducesTheMouthBlendShape(string sample)
+    public void MouthBlendShapesAreExportedForTheRuntime(string sample)
     {
         var (model, game, result) = Convert(sample);
+        Assert.DoesNotContain(result.Body.Skin.Bones, x => x.Name.Contains("jaw", StringComparison.OrdinalIgnoreCase));
         if (!model.Expressions.TryGetValue("aa", out var binds) || binds.Count == 0)
+        {
+            Assert.False(result.LipSync);
             return; // sample without mouth shapes
+        }
 
         Assert.True(result.LipSync);
-        var jaw = result.Body.Skin.Bones.First(x => x.Name == "vrd_jaw");
-        Assert.Contains(result.Body.Meshes, mesh => mesh.SubMeshes.Any(s => s.BoneIndices.Any(b => result.Body.Skin.Bones[b] == jaw)));
+        Assert.NotEmpty(result.Morphs);
+        foreach (var morph in result.Morphs)
+        {
+            // The runtime finds the mesh by its exact positions.
+            Assert.Single(result.Body.Meshes, x => ReferenceEquals(x.Positions, morph.Positions));
+            Assert.Equal(MorphMesh.VisemeCount, morph.Deltas.Length);
+            Assert.All(morph.Deltas, d => Assert.Equal(morph.Vertices.Length, d.Length));
+        }
+
+        // The 'A' deltas are the avatar's own blend shape, converted to DIVA space and scale.
+        float largestA = result.Morphs.SelectMany(x => x.Deltas[0]).Max(x => x.Length());
+        var aBind = binds[0];
+        var primitive = model.Primitives.First(x => x.Mesh == aBind.Mesh && aBind.MorphIndex < x.MorphDeltas.Count);
+        float largestVrm = model.Primitives.Where(x => x.Mesh == aBind.Mesh)
+            .SelectMany(x => x.MorphDeltas[aBind.MorphIndex]).Max(x => x.Length()) * aBind.Weight;
+        Assert.InRange(largestA, largestVrm * result.Scale * 0.5f, largestVrm * result.Scale * binds.Count * 1.01f + 1e-6f);
     }
 
     [Theory]
@@ -202,7 +220,12 @@ public class ConverterTests
             using var farc = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/objset/mikitm8003.farc"));
             Assert.Contains("mikitm8003_obj.bin", farc.FileNames);
             using var objStream = farc.Open("mikitm8003_obj.bin", EntryStreamMode.MemoryStream);
-            var set = BinaryFile.Load<ObjectSet>(objStream.Source);
+            var objBytes = ((MemoryStream)objStream.Source).ToArray();
+            var set = BinaryFile.Load<ObjectSet>(new MemoryStream(objBytes));
+
+            // The runtime recognises the face by its float positions as stored in the object file.
+            foreach (var morph in result.Morphs)
+                Assert.True(FindStrided(objBytes, morph.Positions), $"positions of {morph.Name} are not stored as plain floats");
             Assert.Equal(2, set.Objects.Count);
             Assert.Equal(result.Body.Skin.Bones.Count, set.Objects[0].Skin.Bones.Count);
             Assert.Equal(result.Body.Skin.Blocks.Count, set.Objects[0].Skin.Blocks.Count);
@@ -231,6 +254,28 @@ public class ConverterTests
             Assert.Equal("8003", modules.Get("module.0.id"));
             Assert.Equal("1", modules.Get("module.data_list.length"));
 
+            if (result.LipSync)
+            {
+                Assert.Contains(ModOutput.MorphPath(manifest), manifest.Files);
+                using var morph = new BinaryReader(File.OpenRead(Path.Combine(mod, ModOutput.MorphPath(manifest))));
+                Assert.Equal(ModOutput.MorphMagic, morph.ReadUInt32());
+                Assert.Equal(ModOutput.MorphVersion, morph.ReadInt32());
+                Assert.Equal(8003, morph.ReadInt32());
+                Assert.Equal(0, morph.ReadInt32()); // MIKU
+                morph.ReadSingle();
+                morph.ReadSingle();
+                Assert.Equal(result.Morphs.Count, morph.ReadInt32());
+
+                // CI hands the file to the native lip sync test (tests/native/morph_test.c).
+                string copyTo = Environment.GetEnvironmentVariable("VROIDDIVA_MORPH_OUT");
+                if (!string.IsNullOrEmpty(copyTo))
+                {
+                    Directory.CreateDirectory(copyTo);
+                    File.Copy(Path.Combine(mod, ModOutput.MorphPath(manifest)),
+                        Path.Combine(copyTo, Path.GetFileNameWithoutExtension(sample) + ".vdm"), true);
+                }
+            }
+
             string names = File.ReadAllText(Path.Combine(mod, "rom/lang2/mod_str_array.toml"));
             Assert.Contains("module.8003 = \"テスト Avatar\"", names);
         }
@@ -239,6 +284,26 @@ public class ConverterTests
             if (Directory.Exists(mod))
                 Directory.Delete(mod, true);
         }
+    }
+
+    /// <summary>True if the positions appear in the bytes as float3 at a fixed stride.</summary>
+    private static bool FindStrided(byte[] bytes, Vector3[] positions)
+    {
+        byte[] Bytes(Vector3 v) => BitConverter.GetBytes(v.X).Concat(BitConverter.GetBytes(v.Y)).Concat(BitConverter.GetBytes(v.Z)).ToArray();
+        bool At(int offset, Vector3 v) => offset >= 0 && offset + 12 <= bytes.Length && bytes.AsSpan(offset, 12).SequenceEqual(Bytes(v));
+
+        for (int first = 0; first + 12 <= bytes.Length; first += 4)
+        {
+            if (!At(first, positions[0]))
+                continue;
+            for (int stride = 12; stride <= 256; stride += 4)
+            {
+                if (Enumerable.Range(0, positions.Length).All(i => At(first + i * stride, positions[i])))
+                    return true;
+            }
+        }
+
+        return false;
     }
 }
 
