@@ -86,9 +86,12 @@ The module replaces the whole default costume, so none of Miku's own body shows 
   avatar with much shorter or longer legs than the character may float slightly or dip into
   the floor in crouching poses.
 - **Module select picture.** New modules have no thumbnail image on the select screen.
-- **IDs.** Each avatar gets a module ID, item number and costume ID that neither the game
+- **IDs.** Each avatar gets a module ID, item number, costume ID, object set, object and
+  texture IDs that neither the game
   (including DLC) nor any other mod in your `mods` folder uses. Module IDs stay below 2000,
-  because older versions of DIVA Mod Loader crash at start-up with higher module IDs. If
+  because older versions of DIVA Mod Loader crash at start-up with higher module IDs, and
+  object and texture IDs are small numbers, because the game's databases size their tables
+  by the highest ID. If
   you install another module mod later and it takes the same IDs, re-save the avatar's
   `.vrm` or its settings file; the avatar then gets new IDs at the next start.
 

@@ -325,7 +325,6 @@ public static class Program
         }
 
         Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3})");
-        manifest.ObjectSetId = MurmurHash.Calculate(manifest.ObjectSetName);
         ModOutput.FillTemplates(manifest, game);
 
         var converter = new AvatarConverter(model, game,
@@ -334,6 +333,9 @@ public static class Program
                 ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync
             }, m => Log("  " + m));
         var result = converter.Convert();
+        IdAllocator.AssignObjectIds(result, manifest, ids, slot);
+        Log($"  Object set ID {manifest.ObjectSetId}, object IDs {string.Join(", ", result.ObjectSet.Objects.Select(x => x.Id))}, " +
+            $"{result.ObjectSet.TextureSet.Textures.Count} textures from ID {result.ObjectSet.TextureSet.Textures.Select(x => x.Id).DefaultIfEmpty().Min()}");
         foreach (string note in result.Notes)
             Log("  note: " + note);
 

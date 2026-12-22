@@ -193,6 +193,21 @@ public sealed class GameData : IDisposable
 
     public bool HasFile(string romPath) => mFiles.ContainsKey(romPath);
 
+    /// <summary>Every file in the game archives whose name ends with the suffix, as (entry, bytes).</summary>
+    public IEnumerable<(string Name, byte[] Bytes)> ArchiveFiles(string suffix)
+    {
+        var files = mFiles.Values.GroupBy(x => x.Entry).Select(x => x.First())
+            .Where(x => x.Entry.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var file in files)
+        {
+            using var stream = file.Cpk.Open(file.Entry, EntryStreamMode.MemoryStream);
+            var memory = new MemoryStream();
+            stream.Source.Seek(0, SeekOrigin.Begin);
+            stream.Source.CopyTo(memory);
+            yield return (file.Entry, Unwrap(memory.ToArray()));
+        }
+    }
+
     /// <summary>
     /// Every table of the given kind in the game archives (stock and DLC), e.g. all
     /// "*gm_module_tbl.farc" archives, as (farc entry name, table bytes) pairs.

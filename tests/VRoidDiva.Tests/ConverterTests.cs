@@ -214,6 +214,22 @@ public class ConverterTests
             };
             ModOutput.FillTemplates(manifest, game);
             var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = manifest.ObjectSetName, MaxTextureSize = 256 }).Convert();
+            var ids = new IdAllocator();
+            var stockDb = new ObjectDatabase();
+            var stockSet = new ObjectSetInfo { Name = "MIKITM000", Id = 4000 };
+            stockSet.Objects.Add(new ObjectInfo { Name = "MIKITM000_BODY", Id = 30000 });
+            stockDb.ObjectSets.Add(stockSet);
+            ids.AddObjectDatabase(stockDb, true);
+            var stockTex = new TextureDatabase();
+            stockTex.Textures.Add(new TextureInfo { Name = "T", Id = 50000 });
+            ids.AddTextureDatabase(stockTex, true);
+            IdAllocator.AssignObjectIds(result, manifest, ids, 3);
+            Assert.Equal(4001u, manifest.ObjectSetId);
+            Assert.Equal(new uint[] { 30001, 30002 }, result.ObjectSet.Objects.Select(x => x.Id).ToArray());
+            Assert.All(result.ObjectSet.TextureSet.Textures, t => Assert.True(t.Id > 50000 && t.Id < 50000 + 1000));
+            Assert.All(result.ObjectSet.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures)
+                    .Where(t => t.TextureId != 0xFFFFFFFF), // empty slots
+                t => Assert.Contains(t.TextureId, result.ObjectSet.TextureIds));
             ModOutput.WriteAvatarFiles(mod, manifest, result);
             ModOutput.WriteShared(mod, new[] { manifest });
 
@@ -232,6 +248,8 @@ public class ConverterTests
 
             var objDb = BinaryFile.Load<ObjectDatabase>(Path.Combine(mod, "rom/objset/mod_obj_db.bin"));
             Assert.Equal("MIKITM8003", objDb.ObjectSets.Single().Name);
+            Assert.Equal(4001u, objDb.ObjectSets.Single().Id);
+            Assert.Equal(new uint[] { 30001, 30002 }, objDb.ObjectSets.Single().Objects.Select(x => x.Id).ToArray());
             var texDb = BinaryFile.Load<TextureDatabase>(Path.Combine(mod, "rom/objset/mod_tex_db.bin"));
             Assert.Equal(set.TextureIds.Count, texDb.Textures.Count);
 

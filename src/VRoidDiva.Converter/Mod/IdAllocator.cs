@@ -1,3 +1,7 @@
+using MikuMikuLibrary.Databases;
+using MikuMikuLibrary.IO;
+using MikuMikuLibrary.Objects;
+using VRoidDiva.Convert;
 using VRoidDiva.Game;
 
 namespace VRoidDiva.Mod;
@@ -9,6 +13,10 @@ namespace VRoidDiva.Mod;
 /// Module IDs stay below 2000: the game crashes at start-up with higher module IDs unless a
 /// recent DIVA Mod Loader (0.0.11+, which includes the Eden "Module ID Patch") is installed.
 /// New IDs are taken right above the highest stock ID, the way hand-made module mods do.
+///
+/// Object set, object and texture IDs are small numbers too: the game's object database stores
+/// object and set IDs as 16-bit values and sizes its lookup tables by the highest ID, so hash
+/// IDs (as used by newer DIVA games) crash Mega Mix+ while it loads its databases.
 /// </summary>
 public sealed class IdAllocator
 {
@@ -22,7 +30,59 @@ public sealed class IdAllocator
     private readonly Dictionary<string, int> mStockItemMax = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> mStockCostumeMax = new(StringComparer.OrdinalIgnoreCase);
 
+    public const int MaxObjectId = 0xFFFE;
+
+    private readonly HashSet<int> mObjectSets = new();
+    private readonly HashSet<int> mObjects = new();
+    private readonly HashSet<int> mTextures = new();
+    private int mStockObjectSetMax, mStockObjectMax, mStockTextureMax;
+
     public int OtherModTables { get; private set; }
+
+    /// <summary>Adds an object database (obj_db.bin); stock = true raises the floor new IDs start from.</summary>
+    public void AddObjectDatabase(ObjectDatabase database, bool stock)
+    {
+        foreach (var set in database.ObjectSets)
+        {
+            mObjectSets.Add((int)set.Id);
+            if (stock && set.Id <= MaxObjectId)
+                mStockObjectSetMax = Math.Max(mStockObjectSetMax, (int)set.Id);
+            foreach (var obj in set.Objects)
+            {
+                mObjects.Add((int)obj.Id);
+                if (stock && obj.Id <= MaxObjectId)
+                    mStockObjectMax = Math.Max(mStockObjectMax, (int)obj.Id);
+            }
+        }
+    }
+
+    /// <summary>Adds a texture database (tex_db.bin).</summary>
+    public void AddTextureDatabase(TextureDatabase database, bool stock)
+    {
+        foreach (var texture in database.Textures)
+        {
+            if (texture.Id > int.MaxValue)
+                continue;
+            mTextures.Add((int)texture.Id);
+            if (stock && texture.Id < 0x00FFFFFF)
+                mStockTextureMax = Math.Max(mStockTextureMax, (int)texture.Id);
+        }
+    }
+
+    private void AddDatabaseFile(string name, byte[] bytes, bool stock, Action<string> log)
+    {
+        try
+        {
+            if (name.EndsWith("obj_db.bin", StringComparison.OrdinalIgnoreCase))
+                AddObjectDatabase(BinaryFile.Load<ObjectDatabase>(new MemoryStream(bytes)), stock);
+            else if (name.EndsWith("tex_db.bin", StringComparison.OrdinalIgnoreCase))
+                AddTextureDatabase(BinaryFile.Load<TextureDatabase>(new MemoryStream(bytes)), stock);
+        }
+        catch (Exception e)
+        {
+            log?.Invoke($"Could not read {name}: {e.Message}");
+        }
+    }
 
     /// <summary>Adds a stock or DLC table (stock = true raises the floor new IDs start from).</summary>
     public void AddTable(string entryName, byte[] bytes, bool stock)
@@ -81,6 +141,10 @@ public sealed class IdAllocator
             ids.AddTable(name, bytes, true);
         foreach (var (name, bytes) in game.ArchiveTables("chritm_prop.farc"))
             ids.AddTable(name, bytes, true);
+        foreach (var (name, bytes) in game.ArchiveFiles("obj_db.bin"))
+            ids.AddDatabaseFile(name, bytes, true, log);
+        foreach (var (name, bytes) in game.ArchiveFiles("tex_db.bin"))
+            ids.AddDatabaseFile(name, bytes, true, log);
 
         string modsDirectory = Path.GetDirectoryName(Path.GetFullPath(modDirectory).TrimEnd(Path.DirectorySeparatorChar, '/'));
         if (modsDirectory != null && Directory.Exists(modsDirectory))
@@ -90,6 +154,31 @@ public sealed class IdAllocator
                 if (Path.GetFullPath(mod).TrimEnd(Path.DirectorySeparatorChar, '/')
                     .Equals(Path.GetFullPath(modDirectory).TrimEnd(Path.DirectorySeparatorChar, '/'), StringComparison.OrdinalIgnoreCase))
                     continue;
+
+                foreach (string pattern in new[] { "*obj_db.bin", "*tex_db.bin" })
+                {
+                    IEnumerable<string> files;
+                    try
+                    {
+                        files = Directory.GetFiles(mod, pattern, SearchOption.AllDirectories);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    foreach (string file in files)
+                    {
+                        try
+                        {
+                            ids.AddDatabaseFile(file, GameData.Unwrap(File.ReadAllBytes(file)), false, log);
+                        }
+                        catch (Exception e)
+                        {
+                            log?.Invoke($"Could not read {file}: {e.Message}");
+                        }
+                    }
+                }
 
                 foreach (string pattern in new[] { "*gm_module_tbl.farc", "*chritm_prop.farc" })
                 {
@@ -121,6 +210,9 @@ public sealed class IdAllocator
         }
 
         log?.Invoke($"IDs in use: {ids.mModules.Count} modules (highest stock {ids.mStockModuleMax}), " +
+                    $"{ids.mObjectSets.Count} object sets (highest stock {ids.mStockObjectSetMax}), " +
+                    $"{ids.mObjects.Count} objects (highest stock {ids.mStockObjectMax}), " +
+                    $"{ids.mTextures.Count} textures (highest stock {ids.mStockTextureMax}), " +
                     $"{ids.OtherModTables} tables from other mods");
         return ids;
     }
@@ -128,6 +220,11 @@ public sealed class IdAllocator
     /// <summary>Marks IDs one of this mod's avatars already holds.</summary>
     public void Reserve(AvatarManifest manifest, string prefix)
     {
+        mObjectSets.Add((int)manifest.ObjectSetId);
+        foreach (var obj in manifest.Objects)
+            mObjects.Add((int)obj.Id);
+        foreach (var texture in manifest.Textures)
+            mTextures.Add((int)texture.Id);
         mModules.Add(manifest.ModuleId);
         Set(mItems, prefix).Add(manifest.ItemNumber);
         Set(mCostumes, prefix).Add(manifest.CostumeId);
@@ -160,6 +257,59 @@ public sealed class IdAllocator
                  ?? throw new InvalidOperationException($"No free costume ID below {MaxCostumeId + 1} is left for {prefix}.");
         used.Add(id);
         return id;
+    }
+
+    public int TakeObjectSet() => TakeSmall(mObjectSets, mStockObjectSetMax, "object set");
+    public int TakeObject() => TakeSmall(mObjects, mStockObjectMax, "object");
+
+    public int TakeTexture()
+    {
+        int id = Take(mTextures, mStockTextureMax + 1, int.MaxValue - 1).Value;
+        mTextures.Add(id);
+        return id;
+    }
+
+    private static int TakeSmall(HashSet<int> used, int stockMax, string what)
+    {
+        int id = Take(used, stockMax + 1, MaxObjectId) ?? Take(used, 1, MaxObjectId)
+                 ?? throw new InvalidOperationException($"No free {what} ID is left.");
+        used.Add(id);
+        return id;
+    }
+
+    /// <summary>
+    /// Gives the converted object set, its objects and its textures free IDs (the converter
+    /// names them with hashes) and updates every reference to the texture IDs.
+    /// </summary>
+    public static void AssignObjectIds(ConvertResult result, AvatarManifest manifest, IdAllocator ids, int fallbackSlot)
+    {
+        var objectSet = result.ObjectSet;
+        int next = 0;
+        int SetId() => ids?.TakeObjectSet() ?? 0x7000 + fallbackSlot;
+        int ObjectId() => ids?.TakeObject() ?? 0x8000 + fallbackSlot * 4 + next++;
+        int textureFallback = 0x00F00000 + fallbackSlot * 256;
+        int TextureId() => ids?.TakeTexture() ?? textureFallback++;
+
+        manifest.ObjectSetId = (uint)SetId();
+        foreach (var obj in objectSet.Objects)
+            obj.Id = (uint)ObjectId();
+
+        var map = new Dictionary<uint, uint>();
+        foreach (var texture in objectSet.TextureSet.Textures)
+        {
+            uint id = (uint)TextureId();
+            map[texture.Id] = id;
+            texture.Id = id;
+        }
+
+        foreach (var materialTexture in objectSet.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures))
+        {
+            if (map.TryGetValue(materialTexture.TextureId, out uint id))
+                materialTexture.TextureId = id;
+        }
+
+        objectSet.TextureIds.Clear();
+        objectSet.TextureIds.AddRange(objectSet.TextureSet.Textures.Select(x => x.Id));
     }
 
     private static int? Take(HashSet<int> used, int from, int to)
