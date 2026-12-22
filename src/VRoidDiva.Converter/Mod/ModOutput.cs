@@ -46,10 +46,11 @@ public sealed class AvatarManifest
     public bool ModuleTableEncrypted { get; set; }
     public int BodyRpk { get; set; }
 
-    // Head (face) item: the costume's head slot gets an item that shows nothing, hiding the stock face.
-    public int HeadItemNumber { get; set; }
-    public Dictionary<string, string> HeadItemTemplate { get; set; } = new();
-    public List<int> HeadRpks { get; set; } = new();
+    /// <summary>
+    /// The default costume's other items (head, arms...), mirrored so the avatar's costume fills the
+    /// same slots, each holding only the invisible placeholder object.
+    /// </summary>
+    public List<CoverItem> CoverItems { get; set; } = new();
     public List<int> HiddenRpks { get; set; } = new();
 
     // Where the stock game keeps each database.
@@ -60,9 +61,17 @@ public sealed class AvatarManifest
     public string StrArrayDirectory { get; set; }
 }
 
+public sealed class CoverItem
+{
+    public int Number { get; set; }
+    public string Source { get; set; } // stock item name, for the log
+    public Dictionary<string, string> Template { get; set; } = new();
+    public List<int> Rpks { get; set; } = new(); // one per stock object
+}
+
 public static class ModOutput
 {
-    public const int ManifestVersion = 6; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials
+    public const int ManifestVersion = 7; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -141,15 +150,18 @@ public static class ModOutput
         }
 
         manifest.ItemTemplate = game.ItemTable.Subtree(bodyItem).ToDictionary(x => x.Key, x => x.Value);
-        manifest.HeadItemTemplate = game.HeadItem != null
-            ? game.ItemTable.Subtree(game.HeadItem).ToDictionary(x => x.Key, x => x.Value)
-            : new Dictionary<string, string> { ["sub_id"] = GameData.SubIdHead.ToString(), ["type"] = "1", ["attr"] = "0" };
-        manifest.HeadRpks = game.HeadRpks.ToList();
         manifest.BodyRpk = bodyRpk;
-        // Slots the avatar's item fills with the invisible placeholder: the default costume's parts,
-        // plus the character's base body (slot 0) and head (slot 1), which costumes do not replace.
-        manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk)
-            .Concat(new[] { 0, GameData.RpkAtama }).Distinct().OrderBy(x => x).ToList();
+        manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk).ToList();
+
+        // Every other item of the default costume gets a placeholder counterpart (same item type, so
+        // the same slots), which replaces e.g. the stock head and hands.
+        manifest.CoverItems = game.DefaultCostumeItems.Where(x => x != bodyItem).Select(item => new CoverItem
+        {
+            Source = game.ItemTable.Get($"{item}.name") ?? item,
+            Template = game.ItemTable.Subtree(item).ToDictionary(x => x.Key, x => x.Value),
+            Rpks = Enumerable.Range(0, Math.Max(1, game.ItemTable.GetInt($"{item}.data.obj.length")))
+                .Select(o => game.ItemTable.GetInt($"{item}.data.obj.{o}.rpk", -1)).ToList()
+        }).ToList();
         manifest.ItemTableEntryName = game.ItemTableEntryName;
         manifest.ModuleTableEntryName = game.ModuleTableEntryName;
         manifest.ModuleTableEncrypted = game.ModuleTableEncrypted;
@@ -329,14 +341,14 @@ public static class ModOutput
                     WriteItem(table, itemIndex++, m);
                     table.Set($"cos.{index}.id", m.CostumeId);
                     table.Set($"cos.{index}.item.0", m.ItemNumber);
-                    if (m.HeadItemNumber > 0)
+                    int costumeItems = 1;
+                    foreach (var cover in m.CoverItems.Where(x => x.Number > 0))
                     {
-                        WriteHeadItem(table, itemIndex++, m);
-                        table.Set($"cos.{index}.item.1", m.HeadItemNumber);
-                        table.Set($"cos.{index}.item.length", 2);
+                        WriteCoverItem(table, itemIndex++, m, cover);
+                        table.Set($"cos.{index}.item.{costumeItems++}", cover.Number);
                     }
-                    else
-                        table.Set($"cos.{index}.item.length", 1);
+
+                    table.Set($"cos.{index}.item.length", costumeItems);
                     index++;
                 }
 
@@ -433,33 +445,32 @@ public static class ModOutput
         table.Set($"{prefix}.data.obj.length", o);
     }
 
-    /// <summary>The costume's head item: the stock head's settings, but only the invisible placeholder object.</summary>
-    private static void WriteHeadItem(TextTable table, int index, AvatarManifest m)
+    /// <summary>A costume item that keeps a stock item's settings but holds only the invisible placeholder.</summary>
+    private static void WriteCoverItem(TextTable table, int index, AvatarManifest m, CoverItem cover)
     {
         string prefix = $"item.{index}";
-        foreach (var (key, value) in m.HeadItemTemplate)
+        foreach (var (key, value) in cover.Template)
         {
             if (key.StartsWith("data.", StringComparison.Ordinal) || key.StartsWith("objset.", StringComparison.Ordinal))
                 continue; // stock objects, textures and colors are not used
             table.Set($"{prefix}.{key}", value);
         }
 
-        table.Set($"{prefix}.no", m.HeadItemNumber);
-        table.Set($"{prefix}.name", AsciiName(m) + " head");
+        table.Set($"{prefix}.no", cover.Number);
+        table.Set($"{prefix}.name", $"{AsciiName(m)} {index}");
         table.Set($"{prefix}.objset.0", m.ObjectSetName);
         table.Set($"{prefix}.objset.length", 1);
-        if (m.HeadItemTemplate.ContainsKey("org_itm"))
+        if (cover.Template.ContainsKey("org_itm"))
             table.Set($"{prefix}.org_itm", 0);
 
         string hide = m.Objects.Count > 1 ? m.Objects[1].Name : m.Objects[0].Name;
-        var rpks = m.HeadRpks.Count > 0 ? m.HeadRpks : new List<int> { GameData.RpkAtama };
-        for (int o = 0; o < rpks.Count; o++)
+        for (int o = 0; o < cover.Rpks.Count; o++)
         {
-            table.Set($"{prefix}.data.obj.{o}.rpk", rpks[o]);
+            table.Set($"{prefix}.data.obj.{o}.rpk", cover.Rpks[o]);
             table.Set($"{prefix}.data.obj.{o}.uid", hide);
         }
 
-        table.Set($"{prefix}.data.obj.length", rpks.Count);
+        table.Set($"{prefix}.data.obj.length", cover.Rpks.Count);
     }
 
     /// <summary>Table names are ASCII; the real (Unicode) name goes to the string array.</summary>

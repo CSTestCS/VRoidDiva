@@ -213,7 +213,8 @@ public class ConverterTests
                 ModuleId = 8003, ItemNumber = 8003, CostumeId = 503, ObjectSetName = "MIKITM8003"
             };
             ModOutput.FillTemplates(manifest, game);
-            manifest.HeadItemNumber = 8404;
+            Assert.Single(manifest.CoverItems);
+            manifest.CoverItems[0].Number = 8404;
             var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = manifest.ObjectSetName, MaxTextureSize = 256 }).Convert();
             Assert.All(result.Body.Meshes, mesh =>
             {
@@ -273,8 +274,9 @@ public class ConverterTests
             Assert.Equal("2", items.Get("cos.0.item.length"));
             Assert.Equal("8404", items.Get("cos.0.item.1"));
             Assert.Equal("8404", items.Get("item.1.no"));
-            Assert.Equal("24", items.Get("item.1.sub_id"));
+            Assert.Equal("0", items.Get("item.1.sub_id")); // same item type as the stock head item it mirrors
             Assert.Equal("1", items.Get("item.1.data.obj.0.rpk"));
+            Assert.Equal("MIKITM8003", items.Get("item.1.objset.0"));
             Assert.Equal(result.Dummy.Name, items.Get("item.1.data.obj.0.uid"));
             Assert.Equal("2", items.Get("item.length"));
 

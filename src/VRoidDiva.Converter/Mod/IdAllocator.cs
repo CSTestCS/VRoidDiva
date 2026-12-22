@@ -227,13 +227,16 @@ public sealed class IdAllocator
             mTextures.Add((int)texture.Id);
         mModules.Add(manifest.ModuleId);
         Set(mItems, prefix).Add(manifest.ItemNumber);
-        if (manifest.HeadItemNumber > 0)
-            Set(mItems, prefix).Add(manifest.HeadItemNumber);
+        foreach (var cover in manifest.CoverItems.Where(x => x.Number > 0))
+            Set(mItems, prefix).Add(cover.Number);
         Set(mCostumes, prefix).Add(manifest.CostumeId);
     }
 
     public bool IsModuleFree(int id) => id > 0 && id <= MaxModuleId && !mModules.Contains(id);
     public bool IsItemFree(string prefix, int id) => id > 0 && !Set(mItems, prefix).Contains(id);
+
+    public bool AreItemsFree(string prefix, AvatarManifest manifest) =>
+        IsItemFree(prefix, manifest.ItemNumber) && manifest.CoverItems.All(x => x.Number <= 0 || IsItemFree(prefix, x.Number));
     public bool IsCostumeFree(string prefix, int id) => id > 0 && id <= MaxCostumeId && !Set(mCostumes, prefix).Contains(id);
 
     public int TakeModule()

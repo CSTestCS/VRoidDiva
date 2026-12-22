@@ -231,7 +231,7 @@ public static class Program
                         foreach (var (otherStem, other) in manifests)
                         {
                             string otherPrefix = Character.Find(other.Character).Prefix;
-                            if (ids.IsModuleFree(other.ModuleId) && ids.IsItemFree(otherPrefix, other.ItemNumber) &&
+                            if (ids.IsModuleFree(other.ModuleId) && ids.AreItemsFree(otherPrefix, other) &&
                                 ids.IsCostumeFree(otherPrefix, other.CostumeId))
                             {
                                 ids.Reserve(other, otherPrefix);
@@ -310,29 +310,30 @@ public static class Program
             manifest.ModuleId = reuseIds.ModuleId;
             manifest.ItemNumber = reuseIds.ItemNumber;
             manifest.CostumeId = reuseIds.CostumeId;
-            manifest.HeadItemNumber = reuseIds.HeadItemNumber;
         }
         else if (ids != null)
         {
             manifest.ModuleId = ids.TakeModule();
             manifest.ItemNumber = ids.TakeItem(character.Prefix);
             manifest.CostumeId = ids.TakeCostume(character.Prefix);
-            manifest.HeadItemNumber = ids.TakeItem(character.Prefix);
         }
         else
         {
             manifest.ModuleId = 1600 + slot % 400;
             manifest.ItemNumber = 8000 + slot;
             manifest.CostumeId = 500 + slot % 400;
-            manifest.HeadItemNumber = 8400 + slot;
         }
 
-        if (manifest.HeadItemNumber <= 0 && ids != null)
-            manifest.HeadItemNumber = ids.TakeItem(character.Prefix);
-        Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, head item {manifest.HeadItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3})");
-        ModOutput.FillTemplates(manifest, game);
-        Log($"  Head slot: {(game.HeadItem != null ? game.ItemTable.Get($"{game.HeadItem}.name") + " (item " + game.ItemTable.Get($"{game.HeadItem}.no") + ")" : "no stock head item found")}, " +
-            $"rpk {string.Join("/", manifest.HeadRpks)}; body rpk {manifest.BodyRpk}, hidden rpks {string.Join("/", manifest.HiddenRpks)}");
+        // Item numbers for the placeholder items that mirror the rest of the default costume.
+        var reusable = reuseIds?.CoverItems.Select(x => x.Number).Where(x => x > 0).ToList() ?? new List<int>();
+        for (int i = 0; i < manifest.CoverItems.Count; i++)
+        {
+            manifest.CoverItems[i].Number = i < reusable.Count && reusable.Count == manifest.CoverItems.Count ? reusable[i]
+                : ids?.TakeItem(character.Prefix) ?? 8400 + slot * 8 + i;
+        }
+
+        Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3}); " +
+            $"placeholder items {string.Join(", ", manifest.CoverItems.Select(x => $"{x.Number} for '{x.Source}'"))}");
 
         var converter = new AvatarConverter(model, game,
             new ConvertOptions

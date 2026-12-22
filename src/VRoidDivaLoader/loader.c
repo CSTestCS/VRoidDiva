@@ -510,6 +510,22 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
         read_memory(object + 0x98, &alpha, 4);
         read_memory(object + 0x9C, &flags, 4);
         runtime_log("  slot %d (our object %u): can_disp %u, alpha %.2f, flags 0x%x", slot, info[0], can_disp, alpha, flags);
+        {
+            uint8_t raw[ITEM_EQUIP_OBJECT_SIZE];
+            if (read_memory(object, raw, sizeof(raw)))
+            {
+                size_t row;
+                for (row = 0; row < sizeof(raw); row += 32)
+                {
+                    char hex[100];
+                    size_t b, n = 0;
+                    for (b = 0; b < 32 && row + b < sizeof(raw); b++)
+                        n += (size_t)_snprintf(hex + n, sizeof(hex) - n, "%02x", raw[row + b]);
+                    hex[sizeof(hex) - 1] = 0;
+                    runtime_log("    +%03x %s", (unsigned)row, hex);
+                }
+            }
+        }
 
         {
             static const struct { int offset; const char *name; } vectors[] = {
