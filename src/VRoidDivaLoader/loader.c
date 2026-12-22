@@ -576,6 +576,10 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
     }
 }
 
+#ifndef VRD_BUILD_ID
+#define VRD_BUILD_ID "dev"
+#endif
+
 static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
 {
     uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)index * ROB_CHARA_SIZE;
@@ -845,6 +849,6 @@ __declspec(dllexport) void Init(void)
 
     run_converter();
     load_morphs();
-    runtime_log("Init done: %d avatar(s) with lip sync data", g_avatar_count);
+    runtime_log("Init done (build %s): %d avatar(s) with lip sync data", VRD_BUILD_ID, g_avatar_count);
     AddVectoredExceptionHandler(0, crash_handler);
 }

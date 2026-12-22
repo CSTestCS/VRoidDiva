@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="VRoidDiva.Tests" />
+    <AssemblyMetadata Include="BuildId" Value="$(BuildId)" Condition="'$(BuildId)' != ''" />
   </ItemGroup>
 
 </Project>

@@ -66,6 +66,11 @@ public sealed class AvatarSettings
 public static class Program
 {
     public const string ConverterVersion = "1.0.0";
+
+    /// <summary>The commit the converter was built from, so logs show which download is installed.</summary>
+    public static string BuildId =>
+        typeof(Program).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyMetadataAttribute), false)
+            .Cast<System.Reflection.AssemblyMetadataAttribute>().FirstOrDefault(x => x.Key == "BuildId")?.Value ?? "dev";
     private const int MaxSlots = 400;
 
     private static StreamWriter sLog;
@@ -137,7 +142,7 @@ public static class Program
             // Log file locked: continue without it.
         }
 
-        Log($"VRoidDiva converter {ConverterVersion}");
+        Log($"VRoidDiva converter {ConverterVersion} (build {BuildId})");
         Log($"Mod folder:  {modDirectory}");
         Log($"Game folder: {gameDirectory}");
 
