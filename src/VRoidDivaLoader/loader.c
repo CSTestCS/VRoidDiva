@@ -564,6 +564,91 @@ static void update_buffers(void)
     LeaveCriticalSection(&g_lock);
 }
 
+/* ------------------------------------------------------------------ crash report */
+
+/* Writes "module+offset" for an address, e.g. "DivaMegaMix.exe+0x4E2330". */
+static void describe_address(uintptr_t address, char *out, size_t size)
+{
+    HMODULE module = NULL;
+    wchar_t path[MAX_PATH];
+    const wchar_t *name;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)address, &module) || !module || !GetModuleFileNameW(module, path, MAX_PATH))
+    {
+        _snprintf(out, size, "0x%llx", (unsigned long long)address);
+        out[size - 1] = 0;
+        return;
+    }
+    name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    _snprintf(out, size, "%ls+0x%llx", name, (unsigned long long)(address - (uintptr_t)module));
+    out[size - 1] = 0;
+}
+
+static int is_code_address(uintptr_t address)
+{
+    MEMORY_BASIC_INFORMATION info;
+    HMODULE module;
+    if (address < 0x10000 || !VirtualQuery((LPCVOID)address, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        return 0;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              (LPCWSTR)address, &module);
+}
+
+/*
+ * Logs serious exceptions (with where they happened and the likely callers) to
+ * VRoidDiva-runtime.log, so a crash can be traced to the game, a database or this DLL.
+ */
+static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
+{
+    static volatile LONG reported;
+    DWORD code = exception->ExceptionRecord->ExceptionCode;
+    char where[512], line[2048];
+    size_t used;
+    int i, found;
+
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_PRIV_INSTRUCTION &&
+        code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED &&
+        code != 0xC0000409 /* stack buffer overrun / fail fast */ && code != 0xC0000374 /* heap corruption */ &&
+        code != 0xE06D7363 /* C++ exception */)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedIncrement(&reported) > 4)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    describe_address((uintptr_t)exception->ExceptionRecord->ExceptionAddress, where, sizeof(where));
+    if (code == EXCEPTION_ACCESS_VIOLATION && exception->ExceptionRecord->NumberParameters >= 2)
+        runtime_log("EXCEPTION 0x%08lx at %s (%s address 0x%llx)", code, where,
+                    exception->ExceptionRecord->ExceptionInformation[0] == 0 ? "reading" :
+                    exception->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : "executing",
+                    (unsigned long long)exception->ExceptionRecord->ExceptionInformation[1]);
+    else
+        runtime_log("EXCEPTION 0x%08lx at %s", code, where);
+
+    if (code != EXCEPTION_STACK_OVERFLOW)
+    {
+        /* Likely callers: code addresses found on the stack. */
+        uintptr_t *stack = (uintptr_t *)exception->ContextRecord->Rsp;
+        used = (size_t)_snprintf(line, sizeof(line), "  stack:");
+        for (i = 0, found = 0; i < 1024 && found < 14; i++)
+        {
+            uintptr_t value;
+            if (!read_memory((uintptr_t)(stack + i), &value, sizeof(value)))
+                break;
+            if (!is_code_address(value))
+                continue;
+            describe_address(value, where, sizeof(where));
+            if (used < sizeof(line) - 1)
+                used += (size_t)_snprintf(line + used, sizeof(line) - used, " %s", where);
+            found++;
+        }
+        line[sizeof(line) - 1] = 0;
+        runtime_log("%s", line);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *device, ID3D11DeviceContext *context)
 {
     void **vtable;
@@ -593,6 +678,16 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
     float dt;
     (void)swap_chain;
 
+    static int frames;
+    if (frames < 601)
+    {
+        frames++;
+        if (frames == 1)
+            runtime_log("first frame drawn");
+        else if (frames == 600)
+            runtime_log("600 frames drawn");
+    }
+
     if (g_avatar_count == 0 || !g_context || !check_game())
         return;
 
@@ -618,4 +713,5 @@ __declspec(dllexport) void Init(void)
     run_converter();
     load_morphs();
     runtime_log("Init done: %d avatar(s) with lip sync data", g_avatar_count);
+    AddVectoredExceptionHandler(0, crash_handler);
 }
