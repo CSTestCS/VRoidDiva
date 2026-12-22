@@ -169,6 +169,33 @@ public class ConverterTests
 
     [Theory]
     [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void ProgramPathConvertsAndWritesTheSharedTables(string sample)
+    {
+        var game = SyntheticGame.Create();
+        string mod = Path.Combine(Path.GetTempPath(), "vroiddiva-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(mod);
+            var settings = new AvatarSettings { Name = "Test", MaxTextureSize = 256 };
+            var manifest = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod);
+            Assert.NotNull(manifest.ItemTableEntryName);
+            Assert.NotEmpty(manifest.CoverItems);
+            Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
+            Assert.NotEmpty(ModOutput.WriteShared(mod, new[] { manifest }));
+
+            // Reconverting with the same IDs keeps the placeholder item numbers.
+            var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
+            Assert.Equal(manifest.CoverItems.Select(x => x.Number), again.CoverItems.Select(x => x.Number));
+        }
+        finally
+        {
+            if (Directory.Exists(mod))
+                Directory.Delete(mod, true);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
     public void MouthBlendShapesAreExportedForTheRuntime(string sample)
     {
         var (model, game, result) = Convert(sample);

@@ -324,6 +324,8 @@ public static class Program
             manifest.CostumeId = 500 + slot % 400;
         }
 
+        ModOutput.FillTemplates(manifest, game);
+
         // Item numbers for the placeholder items that mirror the rest of the default costume.
         var reusable = reuseIds?.CoverItems.Select(x => x.Number).Where(x => x > 0).ToList() ?? new List<int>();
         for (int i = 0; i < manifest.CoverItems.Count; i++)
