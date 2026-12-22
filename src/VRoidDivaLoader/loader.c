@@ -285,6 +285,8 @@ static CRITICAL_SECTION g_lock;
 static tracked_buffer *g_buffers;
 static int g_buffer_count, g_buffer_capacity;
 static ID3D11DeviceContext *g_context;
+static volatile LONG g_avatar_bound;   /* an avatar mesh buffer is bound to slot 0 */
+static volatile LONG g_avatar_draws;   /* draws with it bound since the last report */
 
 typedef HRESULT(STDMETHODCALLTYPE *create_buffer_fn)(ID3D11Device *, const D3D11_BUFFER_DESC *,
                                                      const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
@@ -462,6 +464,7 @@ static float distance3(const float a[3], const float b[3])
 #define ITEM_EQUIP_OBJECT_SIZE 0x208
 #define ITEM_EQUIP_OBJECT_MATS 0x08
 #define ITEM_EQUIP_OBJECT_INFO 0x10
+#define ITEM_EQUIP_OBJECT_CAN_DISP 0xA0
 
 /* Diagnostics: which objects the performer wears and where the body's first bones are. */
 static void log_equipment(uintptr_t rob, uint16_t object_set_id)
@@ -560,7 +563,7 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
             zero += all_zero;
             for (k = 0; k < 3; k++)
             {
-                float t = m[12 + k];
+                float t = m[3 + 4 * k];
                 if (isfinite(t))
                 {
                     if (t < lo[k]) lo[k] = t;
@@ -568,8 +571,8 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
                 }
             }
             if (i < 3 || i + 1 == count)
-                runtime_log("    ex matrix %u: row0(%.3f %.3f %.3f %.3f) row3(%.3f %.3f %.3f %.3f)", (unsigned)i, m[0], m[1], m[2], m[3],
-                            m[12], m[13], m[14], m[15]);
+                runtime_log("    ex matrix %u: row0(%.3f %.3f %.3f %.3f) row1(%.3f %.3f %.3f %.3f) row2(%.3f %.3f %.3f %.3f)",
+                            (unsigned)i, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
         }
         runtime_log("    %u EX matrices: %u invalid, %u zero, translation x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f", (unsigned)count,
                     (unsigned)nan, (unsigned)zero, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
@@ -579,6 +582,30 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
 #ifndef VRD_BUILD_ID
 #define VRD_BUILD_ID "dev"
 #endif
+
+/*
+ * Hides the character's base head (slot 1, ATAMA) for a performer wearing an avatar: costumes and
+ * head items do not replace it, and the avatar brings its own face. The game's per-object display
+ * flag is cleared every frame.
+ */
+static void hide_base_head(uintptr_t rob, uint16_t object_set_id, int log)
+{
+    uintptr_t equip = 0, objects = 0, object;
+    uint16_t info[2];
+    uint8_t can_disp = 0, hidden = 0;
+
+    if (!read_memory(rob + ROB_ITEM_EQUIP, &equip, sizeof(equip)) || !equip ||
+        !read_memory(equip + ITEM_EQUIP_OBJECTS, &objects, sizeof(objects)) || !objects)
+        return;
+    object = objects + 1 * ITEM_EQUIP_OBJECT_SIZE;
+    if (!read_memory(object + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)) || (info[0] == 0xFFFF && info[1] == 0xFFFF) ||
+        info[1] == object_set_id || !read_memory(object + ITEM_EQUIP_OBJECT_CAN_DISP, &can_disp, 1))
+        return;
+    if (can_disp)
+        WriteProcessMemory(GetCurrentProcess(), (void *)(object + ITEM_EQUIP_OBJECT_CAN_DISP), &hidden, 1, NULL);
+    if (log)
+        runtime_log("  base head (slot 1, object %u/%u) hidden", info[1], info[0]);
+}
 
 static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
 {
@@ -613,6 +640,7 @@ static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, floa
         runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, avatar->item_number, list);
         log_equipment(rob, (uint16_t)avatar->object_set_id);
     }
+    hide_base_head(rob, (uint16_t)avatar->object_set_id, !avatar->on_stage);
 
     if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||
         !bone_position((void *)rob, BONE_TL_KUTI_L_WJ, left) || !bone_position((void *)rob, BONE_TL_KUTI_R_WJ, right))
@@ -650,6 +678,18 @@ static void update_mouths(float dt)
         }
         if (found && !avatar->on_stage)
             runtime_log("item %d is on stage, lip sync running", avatar->item_number);
+        if (found)
+        {
+            /* Draw diagnostics: how often the avatar's mesh was drawn, for the first reports on stage. */
+            static int frames, reports;
+            if (++frames >= 300 && reports < 4)
+            {
+                runtime_log("avatar meshes drawn %ld times in the last %d frames (%d tracked buffers)",
+                            InterlockedExchange(&g_avatar_draws, 0), frames, g_buffer_count);
+                frames = 0;
+                reports++;
+            }
+        }
         avatar->on_stage = found;
         vrd_smooth(avatar->weights, avatar->target, dt);
     }
@@ -786,6 +826,150 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* ------------------------------------------------------------------ draw diagnostics */
+
+typedef void(STDMETHODCALLTYPE *ia_set_vertex_buffers_fn)(ID3D11DeviceContext *, UINT, UINT, ID3D11Buffer *const *,
+                                                         const UINT *, const UINT *);
+typedef void(STDMETHODCALLTYPE *draw_indexed_fn)(ID3D11DeviceContext *, UINT, UINT, INT);
+typedef void(STDMETHODCALLTYPE *draw_indexed_instanced_fn)(ID3D11DeviceContext *, UINT, UINT, UINT, INT, UINT);
+
+static ia_set_vertex_buffers_fn g_ia_set_vertex_buffers;
+static draw_indexed_fn g_draw_indexed;
+static draw_indexed_instanced_fn g_draw_indexed_instanced;
+static volatile LONG g_draw_state_logged;
+
+static int is_tracked(ID3D11Buffer *buffer)
+{
+    int b, found = 0;
+    if (!buffer)
+        return 0;
+    EnterCriticalSection(&g_lock);
+    for (b = 0; b < g_buffer_count && !found; b++)
+        found = g_buffers[b].buffer == buffer;
+    LeaveCriticalSection(&g_lock);
+    return found;
+}
+
+static void STDMETHODCALLTYPE hook_ia_set_vertex_buffers(ID3D11DeviceContext *context, UINT start, UINT count,
+                                                         ID3D11Buffer *const *buffers, const UINT *strides,
+                                                         const UINT *offsets)
+{
+    if (start == 0 && count > 0 && buffers)
+        g_avatar_bound = is_tracked(buffers[0]);
+    g_ia_set_vertex_buffers(context, start, count, buffers, strides, offsets);
+}
+
+/* The pipeline state of the first draw of an avatar mesh: shows why a drawn mesh would not be visible. */
+static void log_draw_state(ID3D11DeviceContext *context, UINT index_count, INT base_vertex)
+{
+    ID3D11RasterizerState *rs = NULL;
+    ID3D11BlendState *bs = NULL;
+    ID3D11DepthStencilState *ds = NULL;
+    ID3D11RenderTargetView *rtv[8] = {0};
+    ID3D11DepthStencilView *dsv = NULL;
+    ID3D11VertexShader *vs = NULL;
+    ID3D11PixelShader *ps = NULL;
+    ID3D11InputLayout *layout = NULL;
+    D3D11_VIEWPORT viewport;
+    UINT viewports = 1, stencil_ref = 0, mask = 0, targets = 0, i;
+    float factor[4];
+
+    runtime_log("avatar mesh draw: %u indices, base vertex %d", index_count, base_vertex);
+    ID3D11DeviceContext_RSGetState(context, &rs);
+    if (rs)
+    {
+        D3D11_RASTERIZER_DESC d;
+        ID3D11RasterizerState_GetDesc(rs, &d);
+        runtime_log("  rasterizer: fill %d, cull %d, front ccw %d, depth clip %d, scissor %d", d.FillMode, d.CullMode,
+                    d.FrontCounterClockwise, d.DepthClipEnable, d.ScissorEnable);
+        ID3D11RasterizerState_Release(rs);
+    }
+    else
+        runtime_log("  rasterizer: default");
+
+    ID3D11DeviceContext_OMGetBlendState(context, &bs, factor, &mask);
+    if (bs)
+    {
+        D3D11_BLEND_DESC d;
+        ID3D11BlendState_GetDesc(bs, &d);
+        runtime_log("  blend: enable %d, src %d, dst %d, write mask 0x%x, alpha to coverage %d", d.RenderTarget[0].BlendEnable,
+                    d.RenderTarget[0].SrcBlend, d.RenderTarget[0].DestBlend, d.RenderTarget[0].RenderTargetWriteMask,
+                    d.AlphaToCoverageEnable);
+        ID3D11BlendState_Release(bs);
+    }
+    else
+        runtime_log("  blend: default");
+
+    ID3D11DeviceContext_OMGetDepthStencilState(context, &ds, &stencil_ref);
+    if (ds)
+    {
+        D3D11_DEPTH_STENCIL_DESC d;
+        ID3D11DepthStencilState_GetDesc(ds, &d);
+        runtime_log("  depth: enable %d, write %d, func %d, stencil %d", d.DepthEnable, d.DepthWriteMask, d.DepthFunc,
+                    d.StencilEnable);
+        ID3D11DepthStencilState_Release(ds);
+    }
+
+    ID3D11DeviceContext_OMGetRenderTargets(context, 8, rtv, &dsv);
+    for (i = 0; i < 8; i++)
+    {
+        if (rtv[i])
+        {
+            targets++;
+            ID3D11RenderTargetView_Release(rtv[i]);
+        }
+    }
+    if (dsv)
+        ID3D11DepthStencilView_Release(dsv);
+
+    ID3D11DeviceContext_RSGetViewports(context, &viewports, &viewport);
+    ID3D11DeviceContext_VSGetShader(context, &vs, NULL, NULL);
+    ID3D11DeviceContext_PSGetShader(context, &ps, NULL, NULL);
+    ID3D11DeviceContext_IAGetInputLayout(context, &layout);
+    runtime_log("  %u render targets, depth view %d, viewport %.0fx%.0f, vertex shader %p, pixel shader %p, layout %p", targets,
+                dsv != NULL, viewports ? viewport.Width : 0.0f, viewports ? viewport.Height : 0.0f, (void *)vs, (void *)ps,
+                (void *)layout);
+    if (vs)
+        ID3D11VertexShader_Release(vs);
+    if (ps)
+        ID3D11PixelShader_Release(ps);
+    if (layout)
+        ID3D11InputLayout_Release(layout);
+}
+
+static void STDMETHODCALLTYPE hook_draw_indexed(ID3D11DeviceContext *context, UINT count, UINT start, INT base)
+{
+    if (g_avatar_bound)
+    {
+        InterlockedIncrement(&g_avatar_draws);
+        if (InterlockedCompareExchange(&g_draw_state_logged, 1, 0) == 0)
+            log_draw_state(context, count, base);
+    }
+    g_draw_indexed(context, count, start, base);
+}
+
+static void STDMETHODCALLTYPE hook_draw_indexed_instanced(ID3D11DeviceContext *context, UINT count, UINT instances, UINT start,
+                                                          INT base, UINT start_instance)
+{
+    if (g_avatar_bound)
+    {
+        InterlockedIncrement(&g_avatar_draws);
+        if (InterlockedCompareExchange(&g_draw_state_logged, 1, 0) == 0)
+            log_draw_state(context, count, base);
+    }
+    g_draw_indexed_instanced(context, count, instances, start, base, start_instance);
+}
+
+static void patch_vtable(void **vtable, int index, void *hook, void **original)
+{
+    DWORD protect;
+    if (!VirtualProtect(&vtable[index], sizeof(void *), PAGE_EXECUTE_READWRITE, &protect))
+        return;
+    *original = vtable[index];
+    vtable[index] = hook;
+    VirtualProtect(&vtable[index], sizeof(void *), protect, &protect);
+}
+
 __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *device, ID3D11DeviceContext *context)
 {
     void **vtable;
@@ -805,6 +989,12 @@ __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *dev
     g_create_buffer = (create_buffer_fn)vtable[3];
     vtable[3] = (void *)hook_create_buffer;
     VirtualProtect(&vtable[3], sizeof(void *), protect, &protect);
+
+    /* Draw diagnostics: ID3D11DeviceContext DrawIndexed (12), IASetVertexBuffers (18), DrawIndexedInstanced (20). */
+    vtable = *(void ***)context;
+    patch_vtable(vtable, 12, (void *)hook_draw_indexed, (void **)&g_draw_indexed);
+    patch_vtable(vtable, 18, (void *)hook_ia_set_vertex_buffers, (void **)&g_ia_set_vertex_buffers);
+    patch_vtable(vtable, 20, (void *)hook_draw_indexed_instanced, (void **)&g_draw_indexed_instanced);
     runtime_log("lip sync ready for %d avatar(s)", g_avatar_count);
 }
 

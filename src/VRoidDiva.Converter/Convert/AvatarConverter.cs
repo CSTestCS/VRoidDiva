@@ -835,6 +835,10 @@ public sealed class AvatarConverter
             throw new InvalidDataException("The VRM contains no triangle geometry.");
 
         AabbCalculator.Calculate(body);
+        var sphere = body.BoundingSphere;
+        mLog($"Body: {body.Meshes.Count} meshes, {body.Meshes.Sum(x => x.Positions.Length)} vertices, " +
+             $"{body.Skin.Bones.Count} skin bones; bounds centre ({sphere.Center.X:0.00}, {sphere.Center.Y:0.00}, {sphere.Center.Z:0.00}) " +
+             $"radius {sphere.Radius:0.00}");
         return body;
     }
 
