@@ -227,6 +227,8 @@ public sealed class IdAllocator
             mTextures.Add((int)texture.Id);
         mModules.Add(manifest.ModuleId);
         Set(mItems, prefix).Add(manifest.ItemNumber);
+        if (manifest.HeadItemNumber > 0)
+            Set(mItems, prefix).Add(manifest.HeadItemNumber);
         Set(mCostumes, prefix).Add(manifest.CostumeId);
     }
 

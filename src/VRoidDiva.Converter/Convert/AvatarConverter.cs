@@ -807,6 +807,30 @@ public sealed class AvatarConverter
                 body.Meshes.Add(mesh);
         }
 
+        // Look like the game's own meshes: tangents, the stock vertex attributes and stock-based materials.
+        var stockObjects = mGame.StockObjects;
+        var stockMesh = stockObjects.Where(x => mGame.BodyObjects.Contains(x.Name)).SelectMany(x => x.Meshes).FirstOrDefault()
+                        ?? stockObjects.SelectMany(x => x.Meshes).FirstOrDefault();
+        foreach (var mesh in body.Meshes)
+        {
+            MeshFinisher.GenerateTangents(mesh);
+            MeshFinisher.MatchStockAttributes(mesh, stockMesh);
+        }
+
+        var stockMaterials = stockObjects.SelectMany(x => x.Materials).ToList();
+        var stockSkin = stockMaterials.FirstOrDefault(x => x.ShaderName == "SKIN");
+        var stockCloth = stockMaterials.FirstOrDefault(x => x.ShaderName == "CLOTH") ??
+                         stockMaterials.FirstOrDefault(x => x.ShaderName is not ("SKIN" or "EYEBALL" or "EYELENS" or "HAIR" or "TIGHTS"));
+        for (int i = 0; i < body.Materials.Count; i++)
+        {
+            var material = body.Materials[i];
+            body.Materials[i] = MeshFinisher.FromStock(material.ShaderName == "SKIN" ? stockSkin ?? stockCloth : stockCloth ?? stockSkin, material);
+        }
+
+        if (stockMaterials.Count > 0)
+            mLog($"Materials based on stock {stockSkin?.Name ?? "-"} (skin) and {stockCloth?.Name ?? "-"} (cloth); " +
+                 $"vertex data matches {(stockMesh != null ? "the stock body" : "defaults")}");
+
         if (body.Meshes.Count == 0)
             throw new InvalidDataException("The VRM contains no triangle geometry.");
 

@@ -310,22 +310,29 @@ public static class Program
             manifest.ModuleId = reuseIds.ModuleId;
             manifest.ItemNumber = reuseIds.ItemNumber;
             manifest.CostumeId = reuseIds.CostumeId;
+            manifest.HeadItemNumber = reuseIds.HeadItemNumber;
         }
         else if (ids != null)
         {
             manifest.ModuleId = ids.TakeModule();
             manifest.ItemNumber = ids.TakeItem(character.Prefix);
             manifest.CostumeId = ids.TakeCostume(character.Prefix);
+            manifest.HeadItemNumber = ids.TakeItem(character.Prefix);
         }
         else
         {
             manifest.ModuleId = 1600 + slot % 400;
             manifest.ItemNumber = 8000 + slot;
             manifest.CostumeId = 500 + slot % 400;
+            manifest.HeadItemNumber = 8400 + slot;
         }
 
-        Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3})");
+        if (manifest.HeadItemNumber <= 0 && ids != null)
+            manifest.HeadItemNumber = ids.TakeItem(character.Prefix);
+        Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, head item {manifest.HeadItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3})");
         ModOutput.FillTemplates(manifest, game);
+        Log($"  Head slot: {(game.HeadItem != null ? game.ItemTable.Get($"{game.HeadItem}.name") + " (item " + game.ItemTable.Get($"{game.HeadItem}.no") + ")" : "no stock head item found")}, " +
+            $"rpk {string.Join("/", manifest.HeadRpks)}; body rpk {manifest.BodyRpk}, hidden rpks {string.Join("/", manifest.HiddenRpks)}");
 
         var converter = new AvatarConverter(model, game,
             new ConvertOptions

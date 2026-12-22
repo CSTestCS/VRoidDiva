@@ -72,6 +72,9 @@ public sealed class GameData : IDisposable
 
     public List<string> ReferenceObjects { get; } = new();
 
+    /// <summary>The stock skinned objects of the default costume (templates for materials and vertex layout).</summary>
+    public List<MikuMikuLibrary.Objects.Object> StockObjects { get; } = new();
+
     /// <summary>Stock objects that are skinned to the hips (the costume's body), largest first.</summary>
     public List<string> BodyObjects { get; } = new();
     public OsageSkinParameter OsageTemplate { get; private set; }
@@ -89,6 +92,16 @@ public sealed class GameData : IDisposable
 
     /// <summary>Items of the default costume, as "item.N" key prefixes of <see cref="ItemTable"/>.</summary>
     public List<string> DefaultCostumeItems { get; } = new();
+
+    /// <summary>
+    /// The character's head (face) item, sub_id 24 (HEAD), as an "item.N" prefix, and the item slots
+    /// (rpk) its objects fill. Costumes carry the head separately from the body.
+    /// </summary>
+    public string HeadItem { get; private set; }
+    public List<int> HeadRpks { get; } = new();
+
+    public const int SubIdHead = 24;
+    public const int RpkAtama = 1;
 
     public static GameData Load(string gameDirectory, Character character, Action<string> log)
     {
@@ -412,6 +425,8 @@ public sealed class GameData : IDisposable
                 continue;
 
             DefaultCostumeItems.Add($"item.{i}");
+            if (HeadItem == null && ItemTable.GetInt($"item.{i}.sub_id", -1) == SubIdHead)
+                HeadItem = $"item.{i}";
             for (int o = 0; o < ItemTable.GetInt($"item.{i}.data.obj.length"); o++)
             {
                 int rpk = ItemTable.GetInt($"item.{i}.data.obj.{o}.rpk", -1);
@@ -419,6 +434,35 @@ public sealed class GameData : IDisposable
                     DefaultCostumeRpks.Add(rpk);
             }
         }
+
+        // The costume's own head item, or else the character's first head item.
+        if (HeadItem == null)
+        {
+            int best = int.MaxValue;
+            for (int i = 0; i < ItemTable.GetInt("item.length"); i++)
+            {
+                int no = ItemTable.GetInt($"item.{i}.no", int.MaxValue);
+                if (ItemTable.GetInt($"item.{i}.sub_id", -1) == SubIdHead && no < best)
+                {
+                    best = no;
+                    HeadItem = $"item.{i}";
+                }
+            }
+        }
+
+        if (HeadItem != null)
+        {
+            for (int o = 0; o < ItemTable.GetInt($"{HeadItem}.data.obj.length"); o++)
+            {
+                int rpk = ItemTable.GetInt($"{HeadItem}.data.obj.{o}.rpk", -1);
+                if (rpk >= 0 && !HeadRpks.Contains(rpk))
+                    HeadRpks.Add(rpk);
+            }
+        }
+
+        if (!HeadRpks.Contains(RpkAtama))
+            HeadRpks.Add(RpkAtama);
+        DefaultCostumeRpks.Remove(RpkAtama);
     }
 
     private void LoadReferenceObjects(Action<string> log)
@@ -453,6 +497,15 @@ public sealed class GameData : IDisposable
 
         log?.Invoke($"Reference skeleton: {Bones.Count(x => !x.Value.IsEx)} bones, {ExBlocks.Count} EX nodes " +
                     $"from {ReferenceObjects.Count} objects");
+        foreach (var obj in StockObjects)
+        {
+            var mesh = obj.Meshes.FirstOrDefault();
+            log?.Invoke($"  stock {obj.Name}: {obj.Meshes.Count} meshes" + (mesh == null ? "" :
+                $", vertex data: {(mesh.Normals != null ? "normal " : "")}{(mesh.Tangents != null ? "tangent " : "")}" +
+                $"{(mesh.TexCoords0 != null ? "uv0 " : "")}{(mesh.TexCoords1 != null ? "uv1 " : "")}" +
+                $"{(mesh.Colors0 != null ? "color " : "")}{(mesh.BlendWeights != null ? "skin" : "")}") +
+                $"; shaders: {string.Join(", ", obj.Materials.Select(x => x.ShaderName).Distinct())}");
+        }
 
         // A stock osage parameter set (hair of the default costume) as the physics baseline.
         foreach (string obj in ReferenceObjects)
@@ -483,6 +536,7 @@ public sealed class GameData : IDisposable
         foreach (var obj in objectSet.Objects.Where(x => x.Skin != null))
         {
             ReferenceObjects.Add(obj.Name);
+            StockObjects.Add(obj);
             if (obj.Skin.Bones.Any(x => x.Name.Equals("kl_kosi_etc_wj", StringComparison.OrdinalIgnoreCase)))
                 BodyObjects.Add(obj.Name);
 

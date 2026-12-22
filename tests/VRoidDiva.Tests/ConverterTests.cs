@@ -213,7 +213,13 @@ public class ConverterTests
                 ModuleId = 8003, ItemNumber = 8003, CostumeId = 503, ObjectSetName = "MIKITM8003"
             };
             ModOutput.FillTemplates(manifest, game);
+            manifest.HeadItemNumber = 8404;
             var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = manifest.ObjectSetName, MaxTextureSize = 256 }).Convert();
+            Assert.All(result.Body.Meshes, mesh =>
+            {
+                Assert.NotNull(mesh.Tangents);
+                Assert.All(mesh.Tangents, t => Assert.InRange(new Vector3(t.X, t.Y, t.Z).Length(), 0.99f, 1.01f));
+            });
             var ids = new IdAllocator();
             var stockDb = new ObjectDatabase();
             var stockSet = new ObjectSetInfo { Name = "MIKITM000", Id = 4000 };
@@ -264,6 +270,13 @@ public class ConverterTests
             Assert.Equal("3", items.Get("item.0.data.obj.0.rpk"));
             Assert.Equal(result.Body.Name, items.Get("item.0.data.obj.0.uid"));
             Assert.Equal("503", items.Get("cos.0.id"));
+            Assert.Equal("2", items.Get("cos.0.item.length"));
+            Assert.Equal("8404", items.Get("cos.0.item.1"));
+            Assert.Equal("8404", items.Get("item.1.no"));
+            Assert.Equal("24", items.Get("item.1.sub_id"));
+            Assert.Equal("1", items.Get("item.1.data.obj.0.rpk"));
+            Assert.Equal(result.Dummy.Name, items.Get("item.1.data.obj.0.uid"));
+            Assert.Equal("2", items.Get("item.length"));
 
             using var gm = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/mod_gm_module_tbl.farc"));
             using var moduleStream = gm.Open("gm_module_id.bin", EntryStreamMode.MemoryStream);

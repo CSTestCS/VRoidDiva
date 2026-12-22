@@ -457,6 +457,58 @@ static float distance3(const float a[3], const float b[3])
     return sqrtf(x * x + y * y + z * z);
 }
 
+#define ROB_ITEM_EQUIP 0x30
+#define ITEM_EQUIP_OBJECTS 0x10
+#define ITEM_EQUIP_OBJECT_SIZE 0x208
+#define ITEM_EQUIP_OBJECT_MATS 0x08
+#define ITEM_EQUIP_OBJECT_INFO 0x10
+
+/* Diagnostics: which objects the performer wears and where the body's first bones are. */
+static void log_equipment(uintptr_t rob)
+{
+    uintptr_t equip = 0, objects = 0;
+    char line[1024];
+    size_t used = 0;
+    int slot;
+
+    if (!read_memory(rob + ROB_ITEM_EQUIP, &equip, sizeof(equip)) || !equip ||
+        !read_memory(equip + ITEM_EQUIP_OBJECTS, &objects, sizeof(objects)) || !objects)
+    {
+        runtime_log("  equipment: not readable");
+        return;
+    }
+
+    used = (size_t)_snprintf(line, sizeof(line), "  equipment (slot:set/object):");
+    for (slot = 0; slot < 31; slot++)
+    {
+        uint16_t info[2];
+        if (!read_memory(objects + (uintptr_t)slot * ITEM_EQUIP_OBJECT_SIZE + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)))
+            break;
+        if (info[0] == 0xFFFF && info[1] == 0xFFFF)
+            continue;
+        if (used < sizeof(line) - 1)
+            used += (size_t)_snprintf(line + used, sizeof(line) - used, " %d:%u/%u", slot, info[1], info[0]);
+    }
+    line[sizeof(line) - 1] = 0;
+    runtime_log("%s", line);
+
+    {
+        uintptr_t mats = 0;
+        float m[16];
+        int i;
+        if (read_memory(objects + ITEM_EQUIP_OBJECT_MATS, &mats, sizeof(mats)) && mats)
+        {
+            for (i = 0; i < 4; i++)
+            {
+                if (!read_memory(mats + (uintptr_t)i * 64, m, sizeof(m)))
+                    break;
+                runtime_log("  body matrix %d: x(%.3f %.3f %.3f) t(%.3f %.3f %.3f / %.3f %.3f %.3f)", i, m[0], m[1], m[2],
+                            m[12], m[13], m[14], m[3], m[7], m[11]);
+            }
+        }
+    }
+}
+
 static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
 {
     uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)index * ROB_CHARA_SIZE;
@@ -476,6 +528,20 @@ static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, floa
         wears |= items[i] == avatar->item_number;
     if (!wears)
         return 0;
+
+    if (!avatar->on_stage)
+    {
+        char list[256];
+        size_t used = 0;
+        for (i = 0; i < ROB_ITEM_COS_COUNT && used < sizeof(list) - 1; i++)
+        {
+            if (items[i] > 0)
+                used += (size_t)_snprintf(list + used, sizeof(list) - used, " %d:%d", i, items[i]);
+        }
+        list[sizeof(list) - 1] = 0;
+        runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, avatar->item_number, list);
+        log_equipment(rob);
+    }
 
     if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||
         !bone_position((void *)rob, BONE_TL_KUTI_L_WJ, left) || !bone_position((void *)rob, BONE_TL_KUTI_R_WJ, right))
