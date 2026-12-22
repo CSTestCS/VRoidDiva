@@ -33,6 +33,7 @@ typedef struct vrd_avatar
     int32_t item_number;
     int32_t chara_index;
     float rest_gap, rest_width;
+    uint32_t object_set_id; /* version 2+ */
     uint32_t mesh_count;
     vrd_mesh *meshes;
 

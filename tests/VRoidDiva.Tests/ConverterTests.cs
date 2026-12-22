@@ -295,6 +295,7 @@ public class ConverterTests
                 Assert.Equal(0, morph.ReadInt32()); // MIKU
                 morph.ReadSingle();
                 morph.ReadSingle();
+                Assert.Equal(manifest.ObjectSetId, morph.ReadUInt32());
                 Assert.Equal(result.Morphs.Count, morph.ReadInt32());
 
                 // CI hands the file to the native lip sync test (tests/native/morph_test.c).

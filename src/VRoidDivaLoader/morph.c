@@ -5,7 +5,8 @@
 #include <string.h>
 
 #define VRD_MAGIC 0x4D445256u /* "VRDM" */
-#define VRD_VERSION 1
+#define VRD_VERSION_MIN 1
+#define VRD_VERSION_MAX 2
 
 typedef struct reader
 {
@@ -61,16 +62,21 @@ static void *read_array(reader *r, size_t count, size_t element)
 int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
 {
     reader r = {(const uint8_t *)data, size, 0, 0};
-    uint32_t m, k, j;
+    uint32_t m, k, j, version;
 
     memset(avatar, 0, sizeof(*avatar));
-    if (read_u32(&r) != VRD_MAGIC || read_u32(&r) != VRD_VERSION)
+    if (read_u32(&r) != VRD_MAGIC)
+        return -1;
+    version = read_u32(&r);
+    if (version < VRD_VERSION_MIN || version > VRD_VERSION_MAX)
         return -1;
 
     avatar->item_number = (int32_t)read_u32(&r);
     avatar->chara_index = (int32_t)read_u32(&r);
     avatar->rest_gap = read_f32(&r);
     avatar->rest_width = read_f32(&r);
+    if (version >= 2)
+        avatar->object_set_id = read_u32(&r);
     avatar->mesh_count = read_u32(&r);
     if (r.failed || avatar->mesh_count == 0 || avatar->mesh_count > 4096)
         return -1;

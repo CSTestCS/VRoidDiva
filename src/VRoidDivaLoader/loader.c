@@ -464,7 +464,7 @@ static float distance3(const float a[3], const float b[3])
 #define ITEM_EQUIP_OBJECT_INFO 0x10
 
 /* Diagnostics: which objects the performer wears and where the body's first bones are. */
-static void log_equipment(uintptr_t rob)
+static void log_equipment(uintptr_t rob, uint16_t object_set_id)
 {
     uintptr_t equip = 0, objects = 0;
     char line[1024];
@@ -492,20 +492,71 @@ static void log_equipment(uintptr_t rob)
     line[sizeof(line) - 1] = 0;
     runtime_log("%s", line);
 
+    /* Every slot holding this mod's object set: visibility, alpha and the EX bone matrices. */
+    for (slot = 0; slot < 31; slot++)
     {
-        uintptr_t mats = 0;
-        float m[16];
-        int i;
-        if (read_memory(objects + ITEM_EQUIP_OBJECT_MATS, &mats, sizeof(mats)) && mats)
+        uintptr_t object = objects + (uintptr_t)slot * ITEM_EQUIP_OBJECT_SIZE;
+        uint16_t info[2];
+        uint8_t can_disp = 0;
+        float alpha = 0;
+        uint32_t flags = 0;
+        uintptr_t vec[2];
+        size_t count, i, nan = 0, zero = 0;
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+
+        if (!read_memory(object + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)) || info[1] != object_set_id)
+            continue;
+        read_memory(object + 0xA0, &can_disp, 1);
+        read_memory(object + 0x98, &alpha, 4);
+        read_memory(object + 0x9C, &flags, 4);
+        runtime_log("  slot %d (our object %u): can_disp %u, alpha %.2f, flags 0x%x", slot, info[0], can_disp, alpha, flags);
+
         {
-            for (i = 0; i < 4; i++)
+            static const struct { int offset; const char *name; } vectors[] = {
+                {0xC0, "node blocks"}, {0x158, "osage blocks"}, {0x170, "constraint blocks"}, {0x188, "expression blocks"}};
+            int v;
+            for (v = 0; v < 4; v++)
             {
-                if (!read_memory(mats + (uintptr_t)i * 64, m, sizeof(m)))
-                    break;
-                runtime_log("  body matrix %d: x(%.3f %.3f %.3f) t(%.3f %.3f %.3f / %.3f %.3f %.3f)", i, m[0], m[1], m[2],
-                            m[12], m[13], m[14], m[3], m[7], m[11]);
+                if (read_memory(object + vectors[v].offset, vec, sizeof(vec)) && vec[1] >= vec[0])
+                    runtime_log("    %s: %u", vectors[v].name, (unsigned)((vec[1] - vec[0]) / sizeof(void *)));
             }
         }
+
+        if (!read_memory(object + 0x108, vec, sizeof(vec)) || vec[1] < vec[0])
+            continue;
+        count = (vec[1] - vec[0]) / 64;
+        for (i = 0; i < count && i < 2048; i++)
+        {
+            float m[16];
+            int k, all_zero = 1;
+            if (!read_memory(vec[0] + i * 64, m, sizeof(m)))
+                break;
+            for (k = 0; k < 16; k++)
+            {
+                if (!isfinite(m[k]))
+                {
+                    nan++;
+                    break;
+                }
+                if (m[k] != 0)
+                    all_zero = 0;
+            }
+            zero += all_zero;
+            for (k = 0; k < 3; k++)
+            {
+                float t = m[12 + k];
+                if (isfinite(t))
+                {
+                    if (t < lo[k]) lo[k] = t;
+                    if (t > hi[k]) hi[k] = t;
+                }
+            }
+            if (i < 3 || i + 1 == count)
+                runtime_log("    ex matrix %u: row0(%.3f %.3f %.3f %.3f) row3(%.3f %.3f %.3f %.3f)", (unsigned)i, m[0], m[1], m[2], m[3],
+                            m[12], m[13], m[14], m[15]);
+        }
+        runtime_log("    %u EX matrices: %u invalid, %u zero, translation x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f", (unsigned)count,
+                    (unsigned)nan, (unsigned)zero, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     }
 }
 
@@ -540,7 +591,7 @@ static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, floa
         }
         list[sizeof(list) - 1] = 0;
         runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, avatar->item_number, list);
-        log_equipment(rob);
+        log_equipment(rob, (uint16_t)avatar->object_set_id);
     }
 
     if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||

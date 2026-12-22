@@ -62,7 +62,7 @@ public sealed class AvatarManifest
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 5; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials
+    public const int ManifestVersion = 6; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -146,7 +146,10 @@ public static class ModOutput
             : new Dictionary<string, string> { ["sub_id"] = GameData.SubIdHead.ToString(), ["type"] = "1", ["attr"] = "0" };
         manifest.HeadRpks = game.HeadRpks.ToList();
         manifest.BodyRpk = bodyRpk;
-        manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk).ToList();
+        // Slots the avatar's item fills with the invisible placeholder: the default costume's parts,
+        // plus the character's base body (slot 0) and head (slot 1), which costumes do not replace.
+        manifest.HiddenRpks = game.DefaultCostumeRpks.Where(x => x != bodyRpk)
+            .Concat(new[] { 0, GameData.RpkAtama }).Distinct().OrderBy(x => x).ToList();
         manifest.ItemTableEntryName = game.ItemTableEntryName;
         manifest.ModuleTableEntryName = game.ModuleTableEntryName;
         manifest.ModuleTableEncrypted = game.ModuleTableEncrypted;
@@ -212,11 +215,11 @@ public static class ModOutput
     public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
 
     public const uint MorphMagic = 0x4D445256; // "VRDM"
-    public const int MorphVersion = 1;
+    public const int MorphVersion = 2;
 
     /// <summary>
     /// Writes the blend shape file VRoidDiva.dll reads (little endian):
-    /// "VRDM", version, item number, chara index, rest lip gap, rest lip width, mesh count, then per
+    /// "VRDM", version, item number, chara index, rest lip gap, rest lip width, object set ID, mesh count, then per
     /// mesh: vertex count, positions (float3 × count), morphed vertex count, morphed vertex indices,
     /// and float3 deltas for A, I, U, E, O (each × morphed count).
     /// </summary>
@@ -230,6 +233,7 @@ public static class ModOutput
         writer.Write(Math.Max(0, Character.All.ToList().FindIndex(x => x.Name == manifest.Character)));
         writer.Write(result.MouthRestGap);
         writer.Write(result.MouthRestWidth);
+        writer.Write(manifest.ObjectSetId);
         writer.Write(result.Morphs.Count);
 
         foreach (var morph in result.Morphs)

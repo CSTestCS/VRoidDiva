@@ -42,11 +42,12 @@ static writer make_file(float positions[N][3])
     writer w = {0};
     int i, k;
     put_u32(&w, 0x4D445256u);
-    put_u32(&w, 1);
+    put_u32(&w, 2);
     put_u32(&w, 8003);
     put_u32(&w, 0);
     put_f32(&w, 0.004f);
     put_f32(&w, 0.040f);
+    put_u32(&w, 3817);
     put_u32(&w, 1);
     put_u32(&w, N);
     for (i = 0; i < N; i++)
@@ -80,7 +81,7 @@ static void test_find_and_apply(size_t stride, size_t position_offset, size_t pr
     float weights[VRD_VISEMES] = {0.5f, 0, 0, 0, 0.25f};
 
     CHECK(vrd_load(file.data, file.size, &avatar) == 0);
-    CHECK(avatar.item_number == 8003 && avatar.mesh_count == 1);
+    CHECK(avatar.item_number == 8003 && avatar.mesh_count == 1 && avatar.object_set_id == 3817);
 
     /* Interleaved vertices with other attributes (filled with noise), after unrelated data. */
     for (i = 0; i < size; i++)
