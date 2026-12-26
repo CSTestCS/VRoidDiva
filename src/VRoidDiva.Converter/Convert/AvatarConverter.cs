@@ -27,10 +27,13 @@ public sealed class ConvertOptions
     public float LipSyncStrength = 1.0f;
 
     /// <summary>
-    /// Diagnostic: adds an unchanged copy of the stock body object to the object set, shown in a
-    /// placeholder slot, to tell registration problems apart from problems in the converted mesh.
+    /// Diagnostic: adds variants of the body (stock material; rigid hip skinning; both) that the
+    /// costume shows in place of the body, to find which part keeps the body from being visible.
     /// </summary>
-    public bool StockTestObject;
+    public bool DiagnosticVariants;
+
+    /// <summary>Write the runtime retargeting table for VRoidDiva.dll (off: the game evaluates the constraints).</summary>
+    public bool RuntimeRetarget;
 }
 
 public sealed class RetargetBone
@@ -45,7 +48,8 @@ public sealed class ConvertResult
     public ObjectSet ObjectSet;
     public DivaObject Body;
     public DivaObject Dummy;
-    public DivaObject StockTest; // diagnostic copy of a stock object, or null
+    public List<DivaObject> Variants = new(); // diagnostic body variants: centre (body slot), then the two side ones
+    public bool RuntimeRetarget;
 
     /// <summary>Bones VRoidDiva.dll computes at runtime (Mega Mix+ ignores constraint blocks), and the EX table size.</summary>
     public List<RetargetBone> Retarget = new();
@@ -169,14 +173,15 @@ public sealed class AvatarConverter
         var dummy = BuildDummy();
         objectSet.Objects.Add(body);
         objectSet.Objects.Add(dummy);
-        if (mOptions.StockTestObject && CopyStockBody() is { } stockTest)
+        if (mOptions.DiagnosticVariants)
         {
-            objectSet.Objects.Add(stockTest);
-            mResult.StockTest = stockTest;
+            mResult.Variants.AddRange(BuildVariants(body));
+            objectSet.Objects.AddRange(mResult.Variants);
         }
+        mResult.RuntimeRetarget = mOptions.RuntimeRetarget;
         objectSet.TextureIds.AddRange(objectSet.TextureSet.Textures.Select(x => x.Id));
 
-        BuildRetargetTable(body);
+        BuildRetargetTable(body); // only written when RuntimeRetarget is on
         mResult.ObjectSet = objectSet;
         mResult.Body = body;
         mResult.Dummy = dummy;
@@ -1144,23 +1149,72 @@ public sealed class AvatarConverter
         mLog($"EX matrix table: {strings.Count} entries; {mResult.Retarget.Count} bones retargeted at runtime by VRoidDiva.dll");
     }
 
-    /// <summary>An unchanged copy (via a save/load round trip) of the stock body object, renamed.</summary>
-    private DivaObject CopyStockBody()
+    /// <summary>
+    /// Diagnostic body variants: T1 = the body with the stock material (pink without stock textures),
+    /// T2 = the body rigidly on the hip bone with its own materials, moved 0.7 m to the avatar's left,
+    /// T3 = rigid with the stock material, moved 0.7 m to the right.
+    /// </summary>
+    private IEnumerable<DivaObject> BuildVariants(DivaObject body)
     {
-        var stock = mGame.StockObjects.FirstOrDefault(x => mGame.BodyObjects.Contains(x.Name)) ?? mGame.StockObjects.FirstOrDefault();
-        if (stock == null)
-            return null;
+        var stockMaterial = mGame.StockObjects.SelectMany(x => x.Materials).FirstOrDefault(x => x.ShaderName == "CLOTH")
+                            ?? mGame.StockObjects.SelectMany(x => x.Materials).FirstOrDefault();
 
-        var holder = new ObjectSet { Format = BinaryFormat.FT };
-        holder.Objects.Add(stock);
-        using var stream = new MemoryStream();
-        holder.Save(stream, true);
-        stream.Position = 0;
-        var copy = BinaryFile.Load<ObjectSet>(stream).Objects.Single();
-        copy.Name = $"{mOptions.ObjectSetName}_VRD_TEST";
-        copy.Id = MurmurHash.Calculate(copy.Name);
-        mLog($"Diagnostic: added an unchanged copy of stock {stock.Name} as {copy.Name}");
-        return copy;
+        var t1 = new DivaObject { Name = $"{mOptions.ObjectSetName}_VRD_T1", Skin = body.Skin, BoundingSphere = body.BoundingSphere };
+        t1.Id = MurmurHash.Calculate(t1.Name);
+        t1.Meshes.AddRange(body.Meshes);
+        foreach (var material in body.Materials)
+            t1.Materials.Add(stockMaterial != null ? MeshFinisher.Clone(stockMaterial) : material);
+        yield return t1;
+        yield return Rigid("T2", false, 0.7f);
+        yield return Rigid("T3", true, -0.7f);
+        mLog($"Diagnostic variants: T1 (stock material {stockMaterial?.Name ?? "-"}), T2 (rigid, own materials), T3 (rigid, stock material)");
+
+        DivaObject Rigid(string tag, bool useStockMaterial, float offsetX)
+        {
+            string hipsSource = mExByNode[mModel.Human("hips")].ParentName;
+            var hips = Ref(hipsSource);
+            var skin = new Skin();
+            skin.Bones.Add(new BoneInfo { Name = hipsSource, Id = hips.Id, InverseBindPoseMatrix = hips.InverseBindPose });
+            var obj = new DivaObject { Name = $"{mOptions.ObjectSetName}_VRD_{tag}", Skin = skin };
+            obj.Id = MurmurHash.Calculate(obj.Name);
+            if (useStockMaterial && stockMaterial != null)
+                obj.Materials.Add(MeshFinisher.Clone(stockMaterial));
+            else
+                obj.Materials.AddRange(body.Materials);
+
+            foreach (var source in body.Meshes)
+            {
+                int n = source.Positions.Length;
+                var mesh = new Mesh
+                {
+                    Name = source.Name,
+                    Positions = source.Positions.Select(p => p + new Vector3(offsetX, 0, 0)).ToArray(),
+                    Normals = source.Normals,
+                    Tangents = source.Tangents,
+                    TexCoords0 = source.TexCoords0,
+                    TexCoords1 = source.TexCoords1,
+                    Colors0 = source.Colors0,
+                    BlendWeights = Enumerable.Repeat(new Vector4(1, 0, 0, 0), n).ToArray(),
+                    BlendIndices = Enumerable.Repeat(new Vector4Int(0, -1, -1, -1), n).ToArray()
+                };
+                foreach (var sub in source.SubMeshes)
+                {
+                    mesh.SubMeshes.Add(new SubMesh
+                    {
+                        MaterialIndex = useStockMaterial ? 0 : sub.MaterialIndex,
+                        PrimitiveType = sub.PrimitiveType,
+                        IndexFormat = sub.IndexFormat,
+                        Indices = sub.Indices,
+                        BoneIndices = new ushort[] { 0 },
+                        BonesPerVertex = 4
+                    });
+                }
+                obj.Meshes.Add(mesh);
+            }
+
+            AabbCalculator.Calculate(obj);
+            return obj;
+        }
     }
 
     private DivaObject BuildDummy()

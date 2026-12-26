@@ -52,8 +52,9 @@ public sealed class AvatarManifest
     /// </summary>
     public List<CoverItem> CoverItems { get; set; } = new();
 
-    /// <summary>Diagnostic stock-copy object shown by one placeholder item, or null.</summary>
-    public string TestObjectName { get; set; }
+    /// <summary>Diagnostic: object shown in the body's place (null: the body), and objects shown by the placeholder item that fills the most slots.</summary>
+    public string BodyObjectName { get; set; }
+    public List<string> TestObjectNames { get; set; } = new();
     public List<int> HiddenRpks { get; set; } = new();
 
     // Where the stock game keeps each database.
@@ -74,7 +75,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 9; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting
+    public const int ManifestVersion = 10; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -224,7 +225,8 @@ public static class ModOutput
         }
 
         manifest.Objects = objectSet.Objects.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
-        manifest.TestObjectName = result.StockTest?.Name;
+        manifest.BodyObjectName = result.Variants.Count > 0 ? result.Variants[0].Name : null;
+        manifest.TestObjectNames = result.Variants.Skip(1).Select(x => x.Name).ToList();
         manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
     }
 
@@ -283,8 +285,9 @@ public static class ModOutput
         // Version 3: runtime retargeting (body object ID, EX table size, bones).
         writer.Write(result.Body.Id);
         writer.Write(result.ExTableCount);
-        writer.Write(result.Retarget.Count);
-        foreach (var bone in result.Retarget)
+        var retarget = result.RuntimeRetarget ? result.Retarget : new List<RetargetBone>();
+        writer.Write(retarget.Count);
+        foreach (var bone in retarget)
         {
             writer.Write(bone.Index);
             writer.Write(bone.Parent);
@@ -449,7 +452,7 @@ public static class ModOutput
         if (m.ItemTemplate.ContainsKey("org_itm"))
             table.Set($"{prefix}.org_itm", 0);
 
-        string body = m.Objects[0].Name;
+        string body = m.BodyObjectName ?? m.Objects[0].Name;
         string hide = m.Objects.Count > 1 ? m.Objects[1].Name : body;
 
         int o = 0;
@@ -492,7 +495,7 @@ public static class ModOutput
         for (int o = 0; o < cover.Rpks.Count; o++)
         {
             table.Set($"{prefix}.data.obj.{o}.rpk", cover.Rpks[o]);
-            table.Set($"{prefix}.data.obj.{o}.uid", o == 0 && m.TestObjectName != null && cover == TestCover(m) ? m.TestObjectName : hide);
+            table.Set($"{prefix}.data.obj.{o}.uid", cover == TestCover(m) && o < m.TestObjectNames.Count ? m.TestObjectNames[o] : hide);
         }
 
         table.Set($"{prefix}.data.obj.length", cover.Rpks.Count);

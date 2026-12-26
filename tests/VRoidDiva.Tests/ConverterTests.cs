@@ -183,6 +183,17 @@ public class ConverterTests
             Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
             Assert.NotEmpty(ModOutput.WriteShared(mod, new[] { manifest }));
 
+            // Diagnostic variants: T1 in the body's place, T2/T3 in the largest placeholder item.
+            Assert.Equal(5, manifest.Objects.Count);
+            Assert.Equal($"{manifest.ObjectSetName}_VRD_T1", manifest.BodyObjectName);
+            using (var chritm = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/mod_chritm_prop.farc")))
+            using (var itemStream = chritm.Open("mikitm_tbl.txt", EntryStreamMode.MemoryStream))
+            {
+                var items = TextTable.Parse(new BinaryReader(itemStream.Source).ReadBytes((int)itemStream.Source.Length));
+                Assert.Equal(manifest.BodyObjectName, items.Get("item.0.data.obj.0.uid"));
+                Assert.Contains(items.Values, x => x.Key.EndsWith(".data.obj.0.uid") && x.Value == $"{manifest.ObjectSetName}_VRD_T2");
+            }
+
             // Reconverting with the same IDs keeps the placeholder item numbers.
             var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
             Assert.Equal(manifest.CoverItems.Select(x => x.Number), again.CoverItems.Select(x => x.Number));
@@ -383,8 +394,9 @@ public class ConverterTests
 
                 Assert.Equal(result.Body.Id, morph.ReadUInt32());
                 Assert.Equal(result.ExTableCount, morph.ReadInt32());
-                Assert.Equal(result.Retarget.Count, morph.ReadInt32());
-                Assert.Equal(morph.BaseStream.Length - morph.BaseStream.Position, result.Retarget.Count * 24L);
+                int written = result.RuntimeRetarget ? result.Retarget.Count : 0;
+                Assert.Equal(written, morph.ReadInt32());
+                Assert.Equal(morph.BaseStream.Length - morph.BaseStream.Position, written * 24L);
 
                 // CI hands the file to the native lip sync test (tests/native/morph_test.c).
                 string copyTo = Environment.GetEnvironmentVariable("VROIDDIVA_MORPH_OUT");

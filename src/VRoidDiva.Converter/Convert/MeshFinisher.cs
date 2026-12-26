@@ -126,6 +126,20 @@ public static class MeshFinisher
         return material;
     }
 
+    /// <summary>A full copy of a material, texture slots included.</summary>
+    public static Material Clone(Material source)
+    {
+        var material = new Material();
+        CopyProperties(source, material);
+        for (int i = 0; i < material.MaterialTextures.Length; i++)
+        {
+            var slot = new MaterialTexture();
+            CopyProperties(source.MaterialTextures[i], slot);
+            material.MaterialTextures[i] = slot;
+        }
+        return material;
+    }
+
     private static void CopyProperties(object from, object to)
     {
         foreach (var property in from.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
