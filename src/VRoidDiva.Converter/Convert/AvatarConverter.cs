@@ -841,11 +841,24 @@ public sealed class AvatarConverter
         var stockObjects = mGame.StockObjects;
         var stockMesh = stockObjects.Where(x => mGame.BodyObjects.Contains(x.Name)).SelectMany(x => x.Meshes).FirstOrDefault()
                         ?? stockObjects.SelectMany(x => x.Meshes).FirstOrDefault();
+        var stockSubMesh = stockMesh?.SubMeshes.FirstOrDefault();
         foreach (var mesh in body.Meshes)
         {
             MeshFinisher.GenerateTangents(mesh);
             MeshFinisher.MatchStockAttributes(mesh, stockMesh);
+            if (stockMesh != null)
+                mesh.Flags = stockMesh.Flags;
+            foreach (var subMesh in mesh.SubMeshes)
+            {
+                MeshFinisher.ToTriangleStrip(subMesh);
+                MeshFinisher.MatchStockSubMesh(subMesh, stockSubMesh);
+            }
         }
+
+        if (stockSubMesh != null)
+            mLog($"Stock sub-mesh: {MeshFinisher.Describe(stockMesh, stockSubMesh)}");
+        if (body.Meshes.Count > 0)
+            mLog($"Avatar sub-mesh: {MeshFinisher.Describe(body.Meshes[0], body.Meshes[0].SubMeshes[0])}");
 
         var stockMaterials = stockObjects.SelectMany(x => x.Materials).ToList();
         var stockSkin = stockMaterials.FirstOrDefault(x => x.ShaderName == "SKIN");
@@ -1253,6 +1266,7 @@ public sealed class AvatarConverter
             BoneIndices = new ushort[] { 0 },
             BonesPerVertex = 4
         });
+        MeshFinisher.ToTriangleStrip(mesh.SubMeshes[0]);
         dummy.Meshes.Add(mesh);
         AabbCalculator.Calculate(dummy);
         return dummy;

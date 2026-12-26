@@ -75,7 +75,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 10; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants
+    public const int ManifestVersion = 11; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 

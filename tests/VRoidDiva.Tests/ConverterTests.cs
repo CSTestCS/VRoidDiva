@@ -183,16 +183,9 @@ public class ConverterTests
             Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
             Assert.NotEmpty(ModOutput.WriteShared(mod, new[] { manifest }));
 
-            // Diagnostic variants: T1 in the body's place, T2/T3 in the largest placeholder item.
-            Assert.Equal(5, manifest.Objects.Count);
-            Assert.Equal($"{manifest.ObjectSetName}_VRD_T1", manifest.BodyObjectName);
-            using (var chritm = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/mod_chritm_prop.farc")))
-            using (var itemStream = chritm.Open("mikitm_tbl.txt", EntryStreamMode.MemoryStream))
-            {
-                var items = TextTable.Parse(new BinaryReader(itemStream.Source).ReadBytes((int)itemStream.Source.Length));
-                Assert.Equal(manifest.BodyObjectName, items.Get("item.0.data.obj.0.uid"));
-                Assert.Contains(items.Values, x => x.Key.EndsWith(".data.obj.0.uid") && x.Value == $"{manifest.ObjectSetName}_VRD_T2");
-            }
+            // Stock-like encoding: triangle strips with restarts, one segment per triangle.
+            Assert.Equal(2, manifest.Objects.Count);
+            Assert.Null(manifest.BodyObjectName);
 
             // Reconverting with the same IDs keeps the placeholder item numbers.
             var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
@@ -301,6 +294,13 @@ public class ConverterTests
             Assert.Single(manifest.CoverItems);
             manifest.CoverItems[0].Number = 8404;
             var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = manifest.ObjectSetName, MaxTextureSize = 256 }).Convert();
+            Assert.All(result.Body.Meshes.SelectMany(x => x.SubMeshes), sub =>
+            {
+                Assert.Equal(PrimitiveType.TriangleStrip, sub.PrimitiveType);
+                Assert.Equal(0, (sub.Indices.Length + 1) % 4);
+                for (int i = 3; i < sub.Indices.Length; i += 4)
+                    Assert.Equal(0xFFFFFFFFu, sub.Indices[i]);
+            });
             Assert.All(result.Body.Meshes, mesh =>
             {
                 Assert.NotNull(mesh.Tangents);

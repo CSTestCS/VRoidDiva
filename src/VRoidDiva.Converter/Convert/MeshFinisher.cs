@@ -67,6 +67,47 @@ public static class MeshFinisher
         }
     }
 
+    /// <summary>
+    /// Rewrites a triangle list as a triangle strip, the primitive every stock mesh uses: each
+    /// triangle is its own strip segment, separated by the 0xFFFF restart index.
+    /// </summary>
+    public static void ToTriangleStrip(SubMesh subMesh)
+    {
+        if (subMesh.PrimitiveType != PrimitiveType.Triangles)
+            return;
+
+        var indices = subMesh.Indices;
+        var strip = new List<uint>(indices.Length / 3 * 4);
+        for (int t = 0; t + 2 < indices.Length; t += 3)
+        {
+            if (strip.Count > 0)
+                strip.Add(0xFFFFFFFF); // written as 0xFFFF (strip restart)
+            strip.Add(indices[t]);
+            strip.Add(indices[t + 1]);
+            strip.Add(indices[t + 2]);
+        }
+
+        subMesh.Indices = strip.ToArray();
+        subMesh.PrimitiveType = PrimitiveType.TriangleStrip;
+    }
+
+    /// <summary>Copies the stock sub-mesh's texture coordinate mapping and shadow flags.</summary>
+    public static void MatchStockSubMesh(SubMesh subMesh, SubMesh stock)
+    {
+        if (stock == null)
+            return;
+        if (stock.TexCoordIndices?.Length == 8)
+            subMesh.TexCoordIndices = (byte[])stock.TexCoordIndices.Clone();
+        subMesh.Flags = stock.Flags;
+    }
+
+    /// <summary>One line describing a sub-mesh's encoding, for comparing ours with the game's.</summary>
+    public static string Describe(Mesh mesh, SubMesh subMesh) =>
+        $"primitive {subMesh.PrimitiveType}, index format {subMesh.IndexFormat}, {subMesh.Indices.Length} indices " +
+        $"(restarts {subMesh.Indices.Count(x => x == 0xFFFFFFFF)}), bones {subMesh.BoneIndices?.Length ?? 0} x{subMesh.BonesPerVertex}, " +
+        $"uv map {(subMesh.TexCoordIndices == null ? "-" : string.Join(",", subMesh.TexCoordIndices))}, flags {subMesh.Flags}, " +
+        $"mesh flags {mesh.Flags}, {mesh.Positions.Length} vertices, max index {subMesh.Indices.Where(x => x != 0xFFFFFFFF).DefaultIfEmpty().Max()}";
+
     /// <summary>Adds the optional vertex attributes the stock meshes carry (second UV set, vertex color).</summary>
     public static void MatchStockAttributes(Mesh mesh, Mesh stock)
     {

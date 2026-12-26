@@ -346,7 +346,7 @@ public static class Program
             new ConvertOptions
             {
                 ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
-                DiagnosticVariants = true
+                DiagnosticVariants = false
             }, m => Log("  " + m));
         var result = converter.Convert();
         IdAllocator.AssignObjectIds(result, manifest, ids, slot);
