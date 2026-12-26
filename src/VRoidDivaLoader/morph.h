@@ -73,6 +73,9 @@ typedef struct vrd_match
     size_t stride; /* bytes between vertices */
 } vrd_match;
 
+/* Every mesh of every avatar found in a buffer (a buffer can hold several meshes). Returns the count. */
+int vrd_find_all(vrd_avatar *avatars, int avatar_count, const void *data, size_t size, vrd_match *matches, int max);
+
 /* Reads a .vdm file written by the converter. Returns 0 on success. */
 int vrd_load(const void *data, size_t size, vrd_avatar *avatar);
 void vrd_free(vrd_avatar *avatar);

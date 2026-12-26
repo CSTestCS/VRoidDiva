@@ -273,6 +273,28 @@ int vrd_find(vrd_avatar *avatars, int avatar_count, const void *data, size_t siz
     return 0;
 }
 
+int vrd_find_all(vrd_avatar *avatars, int avatar_count, const void *data, size_t size, vrd_match *matches, int max)
+{
+    int a, found = 0;
+    uint32_t m;
+    for (a = 0; a < avatar_count && found < max; a++)
+    {
+        for (m = 0; m < avatars[a].mesh_count && found < max; m++)
+        {
+            size_t first, stride;
+            if (find_mesh(&avatars[a].meshes[m], (const uint8_t *)data, size, &first, &stride))
+            {
+                matches[found].avatar = &avatars[a];
+                matches[found].mesh = &avatars[a].meshes[m];
+                matches[found].first = first;
+                matches[found].stride = stride;
+                found++;
+            }
+        }
+    }
+    return found;
+}
+
 void vrd_range(const vrd_match *match, size_t *begin, size_t *end)
 {
     *begin = match->first + (size_t)match->mesh->min_vertex * match->stride;

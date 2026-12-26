@@ -16,6 +16,7 @@ public sealed class AvatarSettings
     public int MaxTextureSize = 2048;
     public float LipSync = 1.0f;
     public MaterialSettings Materials = new();
+    public PhysicsSettings Physics = new();
 
     /// <summary>Reads avatars/&lt;model&gt;.txt (optional): "name = ...", "character = RIN", "texture_size = 1024".</summary>
     public static AvatarSettings Load(string vrmPath, string fallbackName)
@@ -50,6 +51,29 @@ public sealed class AvatarSettings
                     else if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
                         settings.LipSync = 0;
                     break;
+                case "hair_weight":
+                case "hair_stiffness":
+                case "skirt_weight":
+                case "skirt_stiffness":
+                case "other_weight":
+                case "other_stiffness":
+                case "collision_size":
+                    if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float factor))
+                    {
+                        factor = Math.Clamp(factor, 0, key == "collision_size" ? 3 : 5);
+                        var p = settings.Physics;
+                        switch (key)
+                        {
+                            case "hair_weight": p.HairWeight = factor; break;
+                            case "hair_stiffness": p.HairStiffness = factor; break;
+                            case "skirt_weight": p.SkirtWeight = factor; break;
+                            case "skirt_stiffness": p.SkirtStiffness = factor; break;
+                            case "other_weight": p.OtherWeight = factor; break;
+                            case "other_stiffness": p.OtherStiffness = factor; break;
+                            default: p.CollisionSize = factor; break;
+                        }
+                    }
+                    break;
                 case "texture_size":
                     if (int.TryParse(value, out int size) && size >= 256)
                         settings.MaxTextureSize = Math.Min(4096, size);
@@ -61,7 +85,7 @@ public sealed class AvatarSettings
     }
 
     public override string ToString() =>
-        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}|" +
+        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{Physics}|" +
         System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Materials.Canonical())));
 }
 
@@ -360,6 +384,7 @@ public static class Program
             {
                 ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
                 Materials = settings.Materials,
+                Physics = settings.Physics,
                 DiagnosticVariants = false
             }, m => Log("  " + m));
         var result = converter.Convert();

@@ -259,6 +259,12 @@ static void load_morphs(void)
                 runtime_log("loaded %ls: item %d, %u meshes with mouth blend shapes, %u retargeted bones (EX table %u)",
                             data.cFileName, g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count,
                             g_avatars[g_avatar_count].bone_count, g_avatars[g_avatar_count].table_count);
+                {
+                    uint32_t m;
+                    for (m = 0; m < g_avatars[g_avatar_count].mesh_count; m++)
+                        runtime_log("  mouth mesh %u: %u vertices, %u move", m, g_avatars[g_avatar_count].meshes[m].vertex_count,
+                                    g_avatars[g_avatar_count].meshes[m].morph_count);
+                }
                 g_avatar_count++;
             }
             else
@@ -272,14 +278,31 @@ static void load_morphs(void)
 
 /* ------------------------------------------------------------------ morphed vertex buffers */
 
-typedef struct tracked_buffer
+#define MAX_MESHES_PER_BUFFER 16
+
+/* One face mesh inside a tracked buffer: the bytes it spans, unmorphed and morphed. */
+typedef struct tracked_mesh
 {
-    ID3D11Buffer *buffer;
     vrd_match match;
     size_t begin, end;
     uint8_t *original;
     uint8_t *scratch;
-    float applied[VRD_VISEMES];
+} tracked_mesh;
+
+/*
+ * A vertex buffer holding one or more of the avatars' face meshes. Default-usage buffers are
+ * updated range by range; dynamic ones (written with Map) are rewritten whole from a copy.
+ */
+typedef struct tracked_buffer
+{
+    ID3D11Buffer *buffer;
+    int dynamic;
+    size_t size;
+    uint8_t *full; /* dynamic only: the whole buffer as created */
+    int mesh_count;
+    tracked_mesh meshes[MAX_MESHES_PER_BUFFER];
+    float applied[MAX_MESHES_PER_BUFFER][VRD_VISEMES];
+    int updates;
 } tracked_buffer;
 
 static CRITICAL_SECTION g_lock;
@@ -291,12 +314,22 @@ typedef HRESULT(STDMETHODCALLTYPE *create_buffer_fn)(ID3D11Device *, const D3D11
                                                      const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
 static create_buffer_fn g_create_buffer;
 
-static void track(ID3D11Buffer *buffer, const vrd_match *match, const void *initial)
+static void free_tracked(tracked_buffer *t)
+{
+    int i;
+    for (i = 0; i < t->mesh_count; i++)
+    {
+        free(t->meshes[i].original);
+        free(t->meshes[i].scratch);
+    }
+    free(t->full);
+}
+
+static void track(ID3D11Buffer *buffer, const vrd_match *matches, int count, const void *initial, size_t size, int dynamic)
 {
     tracked_buffer *t;
-    size_t begin, end;
+    int i;
 
-    vrd_range(match, &begin, &end);
     EnterCriticalSection(&g_lock);
     if (g_buffer_count == g_buffer_capacity)
     {
@@ -313,49 +346,93 @@ static void track(ID3D11Buffer *buffer, const vrd_match *match, const void *init
 
     t = &g_buffers[g_buffer_count];
     memset(t, 0, sizeof(*t));
-    t->original = (uint8_t *)malloc(end - begin);
-    t->scratch = (uint8_t *)malloc(end - begin);
-    if (!t->original || !t->scratch)
+    t->dynamic = dynamic;
+    t->size = size;
+    if (dynamic && !(t->full = (uint8_t *)malloc(size)))
     {
-        free(t->original);
-        free(t->scratch);
         LeaveCriticalSection(&g_lock);
         return;
     }
-    memcpy(t->original, (const uint8_t *)initial + begin, end - begin);
+    if (dynamic)
+        memcpy(t->full, initial, size);
+
+    for (i = 0; i < count && i < MAX_MESHES_PER_BUFFER; i++)
+    {
+        tracked_mesh *m = &t->meshes[t->mesh_count];
+        vrd_range(&matches[i], &m->begin, &m->end);
+        if (m->end > size || m->begin >= m->end)
+            continue;
+        m->original = (uint8_t *)malloc(m->end - m->begin);
+        m->scratch = (uint8_t *)malloc(m->end - m->begin);
+        if (!m->original || !m->scratch)
+        {
+            free(m->original);
+            free(m->scratch);
+            continue;
+        }
+        memcpy(m->original, (const uint8_t *)initial + m->begin, m->end - m->begin);
+        m->match = matches[i];
+        t->mesh_count++;
+    }
+
+    if (t->mesh_count == 0)
+    {
+        free_tracked(t);
+        LeaveCriticalSection(&g_lock);
+        return;
+    }
+
     t->buffer = buffer;
     ID3D11Buffer_AddRef(buffer);
-    t->match = *match;
-    t->begin = begin;
-    t->end = end;
     g_buffer_count++;
     LeaveCriticalSection(&g_lock);
+}
+
+static int mesh_index(const vrd_match *match)
+{
+    return (int)(match->mesh - match->avatar->meshes);
 }
 
 static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const D3D11_BUFFER_DESC *desc,
                                                     const D3D11_SUBRESOURCE_DATA *initial, ID3D11Buffer **buffer)
 {
-    vrd_match match;
+    vrd_match matches[MAX_MESHES_PER_BUFFER];
     D3D11_BUFFER_DESC changed;
     HRESULT result;
+    int count, dynamic, i;
 
     if (g_avatar_count == 0 || !desc || !initial || !initial->pSysMem || !buffer ||
-        !(desc->BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc->Usage == D3D11_USAGE_DYNAMIC ||
-        desc->Usage == D3D11_USAGE_STAGING ||
-        !vrd_find(g_avatars, g_avatar_count, initial->pSysMem, desc->ByteWidth, &match))
+        !(desc->BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc->Usage == D3D11_USAGE_STAGING)
         return g_create_buffer(device, desc, initial, buffer);
 
-    /* Our face mesh: create it updatable so its blend shapes can be applied every frame. */
-    changed = *desc;
-    changed.Usage = D3D11_USAGE_DEFAULT;
-    changed.CPUAccessFlags = 0;
-    result = g_create_buffer(device, &changed, initial, buffer);
+    count = vrd_find_all(g_avatars, g_avatar_count, initial->pSysMem, desc->ByteWidth, matches, MAX_MESHES_PER_BUFFER);
+    if (count == 0)
+        return g_create_buffer(device, desc, initial, buffer);
+
+    dynamic = desc->Usage == D3D11_USAGE_DYNAMIC;
+    if (dynamic)
+    {
+        result = g_create_buffer(device, desc, initial, buffer);
+    }
+    else
+    {
+        /* Make it updatable so the blend shapes can be applied every frame. */
+        changed = *desc;
+        changed.Usage = D3D11_USAGE_DEFAULT;
+        changed.CPUAccessFlags = 0;
+        result = g_create_buffer(device, &changed, initial, buffer);
+        if (FAILED(result))
+            return g_create_buffer(device, desc, initial, buffer);
+    }
     if (FAILED(result))
-        return g_create_buffer(device, desc, initial, buffer);
+        return result;
 
-    track(*buffer, &match, initial->pSysMem);
-    runtime_log("face mesh of item %d found in a vertex buffer (%u vertices, stride %u)", match.avatar->item_number,
-                match.mesh->vertex_count, (unsigned)match.stride);
+    track(*buffer, matches, count, initial->pSysMem, desc->ByteWidth, dynamic);
+    for (i = 0; i < count; i++)
+        runtime_log("mouth mesh %d of item %d found in a %s vertex buffer (%u bytes, offset %u, %u vertices, stride %u)",
+                    mesh_index(&matches[i]), matches[i].avatar->item_number,
+                    dynamic ? "dynamic" : desc->Usage == D3D11_USAGE_IMMUTABLE ? "immutable" : "default",
+                    desc->ByteWidth, (unsigned)matches[i].first, matches[i].mesh->vertex_count, (unsigned)matches[i].stride);
     return result;
 }
 
@@ -746,6 +823,9 @@ static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, floa
     return 1;
 }
 
+static float g_mouth_log_time;
+static int g_mouth_log_count;
+
 static void update_mouths(float dt)
 {
     int a, i, k;
@@ -772,22 +852,39 @@ static void update_mouths(float dt)
                 avatar->target[k] = 0;
         }
         if (found && !avatar->on_stage)
-            runtime_log("item %d is on stage, lip sync running", avatar->item_number);
+        {
+            runtime_log("item %d is on stage, lip sync running (%d vertex buffers tracked)", avatar->item_number, g_buffer_count);
+            g_mouth_log_time = 0;
+            g_mouth_log_count = 0;
+        }
         avatar->on_stage = found;
         vrd_smooth(avatar->weights, avatar->target, dt);
+
+        /* The first 15 seconds on stage: what the lip bones do and which shapes that gives. */
+        if (found && g_mouth_log_count < 15)
+        {
+            g_mouth_log_time += dt;
+            if (g_mouth_log_time >= 1.0f)
+            {
+                g_mouth_log_time = 0;
+                g_mouth_log_count++;
+                runtime_log("  mouth: lip gap %.4f (closed %.4f, widest %.4f), width %.4f -> A %.2f I %.2f U %.2f E %.2f O %.2f",
+                            gap, avatar->mouth.gap_min, avatar->mouth.gap_min + avatar->mouth.open_max, width,
+                            avatar->weights[0], avatar->weights[1], avatar->weights[2], avatar->weights[3], avatar->weights[4]);
+            }
+        }
     }
 }
 
 static void update_buffers(void)
 {
-    int b, k;
+    int b, i, k;
 
     EnterCriticalSection(&g_lock);
     for (b = 0; b < g_buffer_count; b++)
     {
         tracked_buffer *t = &g_buffers[b];
-        const float *weights = t->match.avatar->weights;
-        float change = 0;
+        int changed = 0;
         ULONG references;
 
         /* The game released its object: drop ours too. */
@@ -796,30 +893,58 @@ static void update_buffers(void)
         if (references <= 1)
         {
             ID3D11Buffer_Release(t->buffer);
-            free(t->original);
-            free(t->scratch);
+            free_tracked(t);
             g_buffers[b] = g_buffers[--g_buffer_count];
             b--;
             continue;
         }
 
-        for (k = 0; k < VRD_VISEMES; k++)
-            change += fabsf(weights[k] - t->applied[k]);
-        if (change < 0.002f)
+        for (i = 0; i < t->mesh_count; i++)
+        {
+            const float *weights = t->meshes[i].match.avatar->weights;
+            for (k = 0; k < VRD_VISEMES; k++)
+            {
+                if (fabsf(weights[k] - t->applied[i][k]) >= 0.002f)
+                    changed = 1;
+            }
+        }
+        if (!changed)
             continue;
 
+        if (t->dynamic)
         {
-            D3D11_BOX box;
-            vrd_apply(&t->match, t->original, t->scratch, weights);
-            box.left = (UINT)t->begin;
-            box.right = (UINT)t->end;
-            box.top = 0;
-            box.bottom = 1;
-            box.front = 0;
-            box.back = 1;
-            ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)t->buffer, 0, &box, t->scratch, 0, 0);
-            memcpy(t->applied, weights, sizeof(t->applied));
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            if (FAILED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)t->buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                continue;
+            memcpy(mapped.pData, t->full, t->size);
+            for (i = 0; i < t->mesh_count; i++)
+            {
+                tracked_mesh *m = &t->meshes[i];
+                vrd_apply(&m->match, m->original, (uint8_t *)mapped.pData + m->begin, m->match.avatar->weights);
+            }
+            ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)t->buffer, 0);
         }
+        else
+        {
+            for (i = 0; i < t->mesh_count; i++)
+            {
+                tracked_mesh *m = &t->meshes[i];
+                D3D11_BOX box;
+                vrd_apply(&m->match, m->original, m->scratch, m->match.avatar->weights);
+                box.left = (UINT)m->begin;
+                box.right = (UINT)m->end;
+                box.top = 0;
+                box.bottom = 1;
+                box.front = 0;
+                box.back = 1;
+                ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)t->buffer, 0, &box, m->scratch, 0, 0);
+            }
+        }
+
+        for (i = 0; i < t->mesh_count; i++)
+            memcpy(t->applied[i], t->meshes[i].match.avatar->weights, sizeof(t->applied[i]));
+        if (t->updates++ == 0)
+            runtime_log("mouth shapes applied to a vertex buffer with %d mouth mesh(es)", t->mesh_count);
     }
     LeaveCriticalSection(&g_lock);
 }

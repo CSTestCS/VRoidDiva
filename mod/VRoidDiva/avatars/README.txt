@@ -23,6 +23,16 @@ MyAvatar.vrm, containing any of these lines:
                               (0 or "off" disables lip sync, 0.5 = half, 2 = double)
     texture_size = 2048       largest texture size (use 1024 to save memory)
 
+  Physics (1 = default, 0.5 = half, 2 = double):
+    skirt_weight = 1          how strongly skirts are pulled down
+    skirt_stiffness = 1       how strongly skirts spring back to their shape
+    hair_weight = 1
+    hair_stiffness = 1
+    other_weight = 1          other swinging parts: bust, ribbons, hoods...
+    other_stiffness = 1
+    collision_size = 1        size of the hip and leg collisions skirts slide over
+                              (raise it if the skirt passes through the body)
+
 Changes take effect at the next game start.
 
 

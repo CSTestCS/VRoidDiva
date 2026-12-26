@@ -37,7 +37,10 @@ static void put_f32(writer *w, float v) { put(w, &v, 4); }
 #define N 300
 
 /* One mesh of N vertices on a grid; vertices 100..199 move with the visemes. */
-static writer make_file(float positions[N][3])
+static writer make_file_at(float positions[N][3], float shift);
+static writer make_file(float positions[N][3]) { return make_file_at(positions, 0); }
+
+static writer make_file_at(float positions[N][3], float shift)
 {
     writer w = {0};
     int i, k;
@@ -53,7 +56,7 @@ static writer make_file(float positions[N][3])
     for (i = 0; i < N; i++)
     {
         positions[i][0] = (float)(i % 17) * 0.01f - 0.08f;
-        positions[i][1] = 1.5f + (float)(i / 17) * 0.003f;
+        positions[i][1] = 1.5f + shift + (float)(i / 17) * 0.003f;
         positions[i][2] = 0.05f + (float)(i % 5) * 0.001f;
         put(&w, positions[i], 12);
     }
@@ -275,6 +278,36 @@ static void test_retarget(void)
     CHECK(fabsf(table[3 * 16 + 3] - 4) < 1e-6f && fabsf(table[3 * 16 + 7] - 8) < 1e-6f && fabsf(table[3 * 16 + 11]) < 1e-6f);
 }
 
+/* Two face meshes packed into one vertex buffer: both are found, each at its own offset. */
+static void test_find_all(void)
+{
+    float a_positions[N][3], b_positions[N][3];
+    writer a_file = make_file_at(a_positions, 0), b_file = make_file_at(b_positions, 0.25f);
+    vrd_avatar avatars[2];
+    vrd_match matches[4];
+    size_t stride = 80, b_start = 64 + N * 80 + 160, size = b_start + N * 80, i;
+    unsigned char *buffer = calloc(1, size);
+
+    CHECK(vrd_load(a_file.data, a_file.size, &avatars[0]) == 0);
+    CHECK(vrd_load(b_file.data, b_file.size, &avatars[1]) == 0);
+    for (i = 0; i < N; i++)
+    {
+        memcpy(buffer + 64 + i * stride, a_positions[i], 12);
+        memcpy(buffer + b_start + i * stride, b_positions[i], 12);
+    }
+
+    CHECK(vrd_find_all(avatars, 2, buffer, size, matches, 4) == 2);
+    CHECK(matches[0].mesh == &avatars[0].meshes[0] && matches[0].first == 64 && matches[0].stride == stride);
+    CHECK(matches[1].mesh == &avatars[1].meshes[0] && matches[1].first == b_start && matches[1].stride == stride);
+    CHECK(vrd_find_all(avatars, 2, buffer, size, matches, 1) == 1); /* respects the limit */
+
+    free(buffer);
+    free(a_file.data);
+    free(b_file.data);
+    vrd_free(&avatars[0]);
+    vrd_free(&avatars[1]);
+}
+
 int main(int argc, char **argv)
 {
     int i;
@@ -282,6 +315,7 @@ int main(int argc, char **argv)
     test_find_and_apply(12, 0, 4096);
     test_find_and_apply(44, 0, 0);
     test_find_and_apply(56, 20, 1024);
+    test_find_all();
     test_mouth();
     test_corrupt();
     test_retarget();

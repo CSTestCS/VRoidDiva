@@ -32,18 +32,23 @@ public sealed class ConvertOptions
     /// </summary>
     public bool DiagnosticVariants;
 
+    /// <summary>Physics multipliers from the avatar's settings (1 = the converter's defaults).</summary>
+    public PhysicsSettings Physics = new();
+
     /// <summary>Per-texture look settings (avatars/&lt;model&gt;.materials.txt).</summary>
     public MaterialSettings Materials = new();
 
-    /// <summary>Write the runtime retargeting table for VRoidDiva.dll (off: the game evaluates the constraints).</summary>
-    public bool RuntimeRetarget;
 }
 
-public sealed class RetargetBone
+public sealed class PhysicsSettings
 {
-    public string Name;
-    public int Index, Parent, Source; // entries in the object's EX matrix table (MML string set order)
-    public Vector3 Local;              // position in the parent's bind frame
+    public float HairWeight = 1, HairStiffness = 1;
+    public float SkirtWeight = 1, SkirtStiffness = 1;
+    public float OtherWeight = 1, OtherStiffness = 1;
+    public float CollisionSize = 1;
+
+    public override string ToString() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{CollisionSize}");
 }
 
 public sealed class ConvertResult
@@ -52,10 +57,7 @@ public sealed class ConvertResult
     public DivaObject Body;
     public DivaObject Dummy;
     public List<DivaObject> Variants = new(); // diagnostic body variants: centre (body slot), then the two side ones
-    public bool RuntimeRetarget;
-
-    /// <summary>Bones VRoidDiva.dll computes at runtime (Mega Mix+ ignores constraint blocks), and the EX table size.</summary>
-    public List<RetargetBone> Retarget = new();
+    /// <summary>Size of the body's EX matrix table (written to the .vdm for the DLL's diagnostics).</summary>
     public int ExTableCount;
     public OsageSkinParameterSet SkinParameters;
     public float Scale;
@@ -182,10 +184,9 @@ public sealed class AvatarConverter
             mResult.Variants.AddRange(BuildVariants(body));
             objectSet.Objects.AddRange(mResult.Variants);
         }
-        mResult.RuntimeRetarget = mOptions.RuntimeRetarget;
         objectSet.TextureIds.AddRange(objectSet.TextureSet.Textures.Select(x => x.Id));
 
-        BuildRetargetTable(body); // only written when RuntimeRetarget is on
+        BuildRetargetTable(body);
         mResult.ObjectSet = objectSet;
         mResult.Body = body;
         mResult.Dummy = dummy;
@@ -320,7 +321,12 @@ public sealed class AvatarConverter
                 if (source != null)
                 {
                     var reference = Ref(source);
-                    ex.Rotation = reference.Rotation;
+                    // Limbs: the rest pose differs (VRoid T-pose, stock arms lowered). Turning the bind
+                    // frame by the arc from the avatar's limb direction to the stock one makes the limb
+                    // point where the stock limb points, instead of adding the motion to a T-pose.
+                    var align = LimbAlignment(human, node, reference, parent);
+                    ex.Rotation = Quaternion.Normalize(Quaternion.Inverse(align) * reference.Rotation);
+                    mAlignment[human] = align;
                     ex.Block = new ConstraintBlock
                     {
                         Coupling = Coupling.Rigid,
@@ -335,6 +341,7 @@ public sealed class AvatarConverter
                 {
                     // No stock equivalent: rigidly follows its parent.
                     ex.Rotation = parent?.Rotation ?? hipsRef.Rotation;
+                    mAlignment[human] = Quaternion.Identity;
                     ex.Block = new ExpressionBlock();
                     mResult.Notes.Add($"'{human}' has no stock equivalent and follows its parent bone.");
                 }
@@ -353,6 +360,115 @@ public sealed class AvatarConverter
         }
 
         mLog($"Retargeted {mExBones.Count} humanoid bones ({mExBones.Count(x => x.Block is ConstraintBlock)} follow stock bones)");
+        foreach (string limb in new[] { "leftUpperArm", "leftLowerArm", "leftHand", "leftUpperLeg", "leftLowerLeg" })
+        {
+            if (mAlignment.TryGetValue(limb, out var q))
+                mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"  {limb}: turned {2 * MathF.Acos(Math.Clamp(MathF.Abs(q.W), 0, 1)) * 180 / MathF.PI:0.0} degrees to the stock rest direction"));
+        }
+    }
+
+    private readonly Dictionary<string, Quaternion> mAlignment = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The next joint along each limb, which gives the limb's direction.</summary>
+    private static string LimbChild(string human, bool isVrm0)
+    {
+        string side = human.StartsWith("left") ? "left" : human.StartsWith("right") ? "right" : null;
+        if (side == null)
+            return null;
+        string part = human[side.Length..];
+        switch (part)
+        {
+            case "Shoulder": return side + "UpperArm";
+            case "UpperArm": return side + "LowerArm";
+            case "LowerArm": return side + "Hand";
+            case "Hand": return side + "MiddleProximal";
+            case "UpperLeg": return side + "LowerLeg";
+            case "LowerLeg": return side + "Foot";
+        }
+
+        foreach (string finger in new[] { "Index", "Middle", "Ring", "Little" })
+        {
+            if (part == finger + "Proximal") return side + finger + "Intermediate";
+            if (part == finger + "Intermediate") return side + finger + "Distal";
+        }
+
+        if (isVrm0)
+        {
+            if (part == "ThumbProximal") return side + "ThumbIntermediate";
+            if (part == "ThumbIntermediate") return side + "ThumbDistal";
+        }
+        else
+        {
+            if (part == "ThumbMetacarpal") return side + "ThumbProximal";
+            if (part == "ThumbProximal") return side + "ThumbDistal";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// World rotation taking the avatar's rest direction of a limb segment onto the stock rest
+    /// direction (shortest arc, so the twist around the limb is kept). Segments without a next
+    /// joint (finger tips, toes) and the shoulders reuse their parent's turn; the spine, neck and
+    /// head are left as they are.
+    /// </summary>
+    private Quaternion LimbAlignment(string human, int node, ReferenceBone reference, ExBone parent)
+    {
+        bool limb = human.Contains("Arm") || human.Contains("Hand") || human.Contains("Leg") || human.Contains("Foot") ||
+                    human.Contains("Toes") || human.Contains("Thumb") || human.Contains("Index") || human.Contains("Middle") ||
+                    human.Contains("Ring") || human.Contains("Little") || human.Contains("Shoulder");
+        if (!limb)
+            return Quaternion.Identity;
+
+        Quaternion Inherited()
+        {
+            string parentHuman = parent?.Name.StartsWith("vrd_") == true ? parent.Name[4..] : null;
+            return parentHuman != null && mAlignment.TryGetValue(parentHuman, out var q) ? q : Quaternion.Identity;
+        }
+
+        // The shoulder is short and its stock joint sits elsewhere: keep it as it is.
+        if (human.Contains("Shoulder"))
+            return Quaternion.Identity;
+
+        string childHuman = LimbChild(human, mModel.IsVrm0);
+        int childNode = childHuman != null ? mModel.Human(childHuman) : -1;
+        ReferenceBone childRef = null;
+        if (childHuman != null)
+        {
+            foreach (string candidate in BoneMap.For(childHuman, mModel.IsVrm0))
+            {
+                childRef = Ref(candidate);
+                if (childRef != null)
+                    break;
+            }
+        }
+
+        if (childNode < 0 || childRef == null)
+            return Inherited();
+
+        var avatarDirection = DivaPosition(childNode) - DivaPosition(node);
+        var stockDirection = childRef.Position - reference.Position;
+        if (avatarDirection.LengthSquared() < 1e-10f || stockDirection.LengthSquared() < 1e-10f)
+            return Inherited();
+
+        return ShortestArc(Vector3.Normalize(avatarDirection), Vector3.Normalize(stockDirection));
+    }
+
+    private static Quaternion ShortestArc(Vector3 from, Vector3 to)
+    {
+        float dot = Math.Clamp(Vector3.Dot(from, to), -1, 1);
+        if (dot > 0.999999f)
+            return Quaternion.Identity;
+        if (dot < -0.999999f)
+        {
+            var axis = Vector3.Cross(from, Vector3.UnitY);
+            if (axis.LengthSquared() < 1e-6f)
+                axis = Vector3.Cross(from, Vector3.UnitZ);
+            return Quaternion.CreateFromAxisAngle(Vector3.Normalize(axis), MathF.PI);
+        }
+
+        return Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.Normalize(Vector3.Cross(from, to)), MathF.Acos(dot)));
     }
 
     /// <summary>
@@ -455,8 +571,14 @@ public sealed class AvatarConverter
         return mExByNode[mModel.Human("hips")];
     }
 
+    private enum ChainType { Hair, Skirt, Other }
+
     private void BuildOsage()
     {
+        var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0 };
+        mSkirtJoints = mModel.SpringChains
+            .Where(c => c.Joints.Count > 1 && ChainKind(c, c.Joints, NearestEx(mModel.Nodes[c.Joints[0].Node].Parent)) == ChainType.Skirt)
+            .SelectMany(c => c.Joints.Skip(1).Select(j => DivaPosition(j.Node))).ToList();
         int chainIndex = 0;
         var used = new HashSet<int>(mExByNode.Keys);
 
@@ -537,12 +659,19 @@ public sealed class AvatarConverter
             block.Position = Vector3.Transform(positions[0] - parent.Position, Quaternion.Inverse(parent.Rotation));
             block.Rotation = (Quaternion.Inverse(parent.Rotation) * frames[0]).ToEulerAngles();
 
+            var kind = ChainKind(chain, filtered, parent);
+            kinds[kind]++;
             mOsageBlocks.Add(block);
-            mOsageParameters.Add(CreateOsageParameter(block, filtered, chain));
+            mOsageParameters.Add(CreateOsageParameter(block, filtered, chain, kind));
             chainIndex++;
         }
 
-        mLog($"Physics: {mOsageBlocks.Count} osage chains from {mModel.SpringChains.Count} spring bone chains");
+        mLog($"Physics: {mOsageBlocks.Count} osage chains from {mModel.SpringChains.Count} spring bone chains " +
+             $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Other]} other); " +
+             $"{BodyCapsules().Count} body collision capsules from the mesh");
+        foreach (var capsule in BodyCapsules())
+            mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"  {capsule.Owner}: radius {capsule.Radius:0.000} m (mesh {capsule.MeshRadius:0.000} m)"));
     }
 
     /// <summary>Rotates frame <paramref name="frame"/> by the shortest arc so its X axis points along <paramref name="direction"/>.</summary>
@@ -575,7 +704,150 @@ public sealed class AvatarConverter
         return Quaternion.Normalize(arc * frame);
     }
 
-    private OsageSkinParameter CreateOsageParameter(OsageBlock block, List<SpringJoint> joints, SpringChain chain)
+    /// <summary>Hair, skirt or other (bust, ribbons...), from the bone names and where the chain hangs.</summary>
+    private ChainType ChainKind(SpringChain chain, List<SpringJoint> joints, ExBone parent)
+    {
+        string names = (chain.Name + " " + string.Join(" ", joints.Take(2).Select(x => mModel.Nodes[x.Node].Name))).ToUpperInvariant();
+        if (names.Contains("SKIRT") || names.Contains("SKT"))
+            return ChainType.Skirt;
+        if (names.Contains("HAIR") || names.Contains("BANG") || names.Contains("PONY") || names.Contains("TAIL"))
+            return ChainType.Hair;
+        if (names.Contains("BUST") || names.Contains("BREAST"))
+            return ChainType.Other;
+        if (parent != null && (parent.Name is "vrd_hips" or "vrd_leftUpperLeg" or "vrd_rightUpperLeg"))
+            return ChainType.Skirt;
+        if (parent != null && parent.Name == "vrd_head")
+            return ChainType.Hair;
+        return ChainType.Other;
+    }
+
+    private sealed class BodyCapsule
+    {
+        public string Owner;
+        public Vector3 A, B; // DIVA world, bind pose
+        public float Radius, MeshRadius;
+    }
+
+    private List<Vector3> mSkirtJoints = new();
+    private List<BodyCapsule> mBodyCapsules;
+
+    /// <summary>
+    /// Collision capsules fitted to the avatar's hips and legs from its own mesh: each covers 90% of
+    /// the vertices that mostly follow that bone, so skirts slide over the hips and thighs instead
+    /// of passing through them. A capsule never reaches a skirt joint at rest (it would push the
+    /// skirt out permanently).
+    /// </summary>
+    private List<BodyCapsule> BodyCapsules()
+    {
+        if (mBodyCapsules != null)
+            return mBodyCapsules;
+        mBodyCapsules = new List<BodyCapsule>();
+
+        int Node(string human) => mModel.Human(human);
+        var targets = new Dictionary<int, List<Vector3>>();
+        foreach (string human in new[] { "hips", "spine", "leftUpperLeg", "rightUpperLeg", "leftLowerLeg", "rightLowerLeg" })
+        {
+            int node = Node(human);
+            if (node >= 0)
+                targets[node] = new List<Vector3>();
+        }
+
+        foreach (var primitive in mModel.Primitives)
+        {
+            if (primitive.Joints == null || primitive.Weights == null)
+                continue;
+            for (int v = 0; v < primitive.Positions.Length; v++)
+            {
+                int best = -1;
+                float weight = 0;
+                for (int k = 0; k < 4; k++)
+                {
+                    if (primitive.Weights[v * 4 + k] > weight)
+                    {
+                        weight = primitive.Weights[v * 4 + k];
+                        best = primitive.Joints[v * 4 + k];
+                    }
+                }
+
+                if (weight >= 0.5f && best >= 0 && targets.TryGetValue(best, out var list))
+                    list.Add(ToDiva(primitive.Positions[v]));
+            }
+        }
+
+        void Add(string ownerHuman, Vector3 a, Vector3 b, IEnumerable<Vector3> points, bool clampToSegment, float tMax = 1)
+        {
+            if (!mExByName.TryGetValue("vrd_" + ownerHuman, out _))
+                return;
+            var distances = new List<float>();
+            foreach (var p in points)
+            {
+                var ab = b - a;
+                float t = ab.LengthSquared() > 1e-10f ? Vector3.Dot(p - a, ab) / ab.LengthSquared() : 0;
+                if (clampToSegment && (t < 0 || t > tMax))
+                    continue;
+                distances.Add(Vector3.Distance(p, a + Math.Clamp(t, 0, 1) * ab));
+            }
+
+            if (distances.Count < 20)
+                return;
+            distances.Sort();
+            // 90% of the vertices, but no more than 1.3 x the median: flared clothes and shoes don't count.
+            float meshRadius = MathF.Min(distances[(int)(distances.Count * 0.9f)], 1.3f * distances[distances.Count / 2]);
+            float radius = meshRadius * mOptions.Physics.CollisionSize;
+
+            // Leave the skirt's rest shape alone.
+            foreach (var joint in mSkirtJoints)
+            {
+                var ab = b - a;
+                float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(joint - a, ab) / ab.LengthSquared(), 0, 1) : 0;
+                float clearance = Vector3.Distance(joint, a + t * ab) - 0.015f * mResult.Scale;
+                radius = MathF.Min(radius, clearance);
+            }
+
+            if (radius > 0.01f * mResult.Scale)
+                mBodyCapsules.Add(new BodyCapsule { Owner = "vrd_" + ownerHuman, A = a, B = b, Radius = radius, MeshRadius = meshRadius });
+        }
+
+        int hips = Node("hips"), leftLeg = Node("leftUpperLeg"), rightLeg = Node("rightUpperLeg");
+        if (hips >= 0 && leftLeg >= 0 && rightLeg >= 0)
+        {
+            // Hips: across the leg joints, moved to the middle of the pelvis (the seat is behind the joints).
+            var a = DivaPosition(leftLeg);
+            var b = DivaPosition(rightLeg);
+            var points = targets[hips];
+            if (points.Count > 0)
+            {
+                var center = points.Aggregate(Vector3.Zero, (x, y) => x + y) / points.Count;
+                var mid = (a + b) / 2;
+                var shift = new Vector3(0, Math.Clamp(center.Y - mid.Y, 0, 0.08f * mResult.Scale), center.Z - mid.Z);
+                Add("hips", a + shift, b + shift, points, false);
+            }
+        }
+
+        foreach (string side in new[] { "left", "right" })
+        {
+            int upper = Node(side + "UpperLeg"), lower = Node(side + "LowerLeg"), foot = Node(side + "Foot");
+            if (upper >= 0 && lower >= 0)
+                Add(side + "UpperLeg", DivaPosition(upper), DivaPosition(lower), targets[upper], true);
+            if (lower >= 0 && foot >= 0)
+                Add(side + "LowerLeg", DivaPosition(lower), DivaPosition(foot), targets[lower], true, 0.8f); // not the shoes
+        }
+
+        return mBodyCapsules;
+    }
+
+    private OsageCollisionParameter CapsuleCollision(BodyCapsule capsule)
+    {
+        var owner = mExByName[capsule.Owner];
+        var collision = new OsageCollisionParameter { Type = 2u, Radius = capsule.Radius };
+        collision.Bone0.Name = owner.Name;
+        collision.Bone0.Position = Vector3.Transform(capsule.A - owner.Position, Quaternion.Inverse(owner.Rotation));
+        collision.Bone1.Name = owner.Name;
+        collision.Bone1.Position = Vector3.Transform(capsule.B - owner.Position, Quaternion.Inverse(owner.Rotation));
+        return collision;
+    }
+
+    private OsageSkinParameter CreateOsageParameter(OsageBlock block, List<SpringJoint> joints, SpringChain chain, ChainType kind)
     {
         var template = mGame.OsageTemplate;
         float stiffness = joints.Average(x => x.Stiffness);
@@ -609,12 +881,25 @@ public sealed class AvatarConverter
         if (gravity <= 0.001f)
             parameter.Force *= 0.5f;
 
+        // Skirts: the stock baseline is hair, which made skirts hang heavy and swing slowly.
+        var physics = mOptions.Physics;
+        var (weightScale, stiffnessScale) = kind switch
+        {
+            ChainType.Skirt => (0.6f * physics.SkirtWeight, 1.3f * physics.SkirtStiffness),
+            ChainType.Hair => (physics.HairWeight, physics.HairStiffness),
+            _ => (physics.OtherWeight, physics.OtherStiffness)
+        };
+        parameter.Force *= weightScale;
+        parameter.Stiffness = Math.Clamp(parameter.Stiffness * stiffnessScale, 0, 0.9f);
+        if (kind == ChainType.Skirt)
+            parameter.AirResistance = Math.Clamp(parameter.AirResistance * 0.75f, 0.05f, 1.0f);
+
         var templateNode = template?.Nodes.FirstOrDefault();
         for (int i = 0; i < block.Nodes.Count; i++)
         {
             parameter.Nodes.Add(new OsageNodeParameter
             {
-                Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale),
+                Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale * (kind == ChainType.Skirt ? physics.CollisionSize : 1)),
                 Weight = templateNode?.Weight ?? 1.0f,
                 InertialCancel = templateNode?.InertialCancel ?? 0,
                 HingeYMin = templateNode?.HingeYMin ?? -90,
@@ -650,7 +935,12 @@ public sealed class AvatarConverter
             collisions.Add((Vector3.Distance(head, chainCenter), collision));
         }
 
-        parameter.Collisions.AddRange(collisions.OrderBy(x => x.Distance).Take(12).Select(x => x.Collision));
+        // Skirts collide with the capsules fitted to the hips and legs first, then the avatar's own colliders.
+        var ordered = new List<OsageCollisionParameter>();
+        if (kind == ChainType.Skirt)
+            ordered.AddRange(BodyCapsules().Select(CapsuleCollision));
+        ordered.AddRange(collisions.OrderBy(x => x.Distance).Select(x => x.Collision));
+        parameter.Collisions.AddRange(ordered.Take(12));
         return parameter;
     }
 
@@ -1159,29 +1449,10 @@ public sealed class AvatarConverter
         return material;
     }
 
-    /// <summary>
-    /// The game keeps one world matrix per EX name, in the order of the skin's string set, and
-    /// fills those of stock bones; constraint-driven bones are left alone, so the DLL computes them.
-    /// </summary>
+    /// <summary>Size of the object's EX matrix table (one entry per name in the skin's string set).</summary>
     private void BuildRetargetTable(DivaObject body)
     {
-        var strings = new MikuMikuLibrary.Objects.Extra.StringSet(body.Skin).Strings.ToList();
-        mResult.ExTableCount = strings.Count;
-        foreach (var ex in mExBones)
-        {
-            if (ex.Block is not ConstraintBlock constraint)
-                continue;
-            int index = strings.IndexOf(ex.Name), parent = strings.IndexOf(ex.ParentName), source = strings.IndexOf(constraint.SourceNodeName);
-            if (index < 0 || parent < 0 || source < 0)
-            {
-                mResult.Notes.Add($"'{ex.Name}' could not be set up for runtime retargeting.");
-                continue;
-            }
-
-            mResult.Retarget.Add(new RetargetBone { Name = ex.Name, Index = index, Parent = parent, Source = source, Local = ex.Block.Position });
-        }
-
-        mLog($"EX matrix table: {strings.Count} entries; {mResult.Retarget.Count} bones retargeted at runtime by VRoidDiva.dll");
+        mResult.ExTableCount = new MikuMikuLibrary.Objects.Extra.StringSet(body.Skin).Strings.Count();
     }
 
     /// <summary>

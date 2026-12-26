@@ -88,10 +88,45 @@ public class ConverterTests
         var (_, game, result) = Convert(sample);
         var simulator = new GameSimulator(result.Body.Skin, RestPose(game));
 
-        foreach (var bone in result.Body.Skin.Bones)
+        // The torso, neck and head keep the avatar's own rest shape; the limbs turn to the stock rest pose.
+        string[] limbs = { "Arm", "Hand", "Leg", "Foot", "Toes", "Thumb", "Index", "Middle", "Ring", "Little" };
+        foreach (var bone in result.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_") && !limbs.Any(l => x.Name.Contains(l))))
             EulerTests.AssertMatrix(Matrix4x4.Identity, simulator.SkinMatrix(bone), 2e-3f, bone.Name);
 
         Assert.True(result.MappedBones > 20, $"only {result.MappedBones} bones mapped");
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void LimbsTakeTheStockRestDirectionInsteadOfTheTPose(string sample)
+    {
+        var (model, game, result) = Convert(sample);
+        var simulator = new GameSimulator(result.Body.Skin, RestPose(game));
+        Vector3 P(string name) => simulator.World(name).Translation;
+
+        foreach (var (avatarFrom, avatarTo, stockFrom, stockTo) in new[]
+                 {
+                     ("vrd_leftUpperArm", "vrd_leftLowerArm", "j_kata_l_wj_cu", "j_ude_l_wj"),
+                     ("vrd_leftLowerArm", "vrd_leftHand", "j_ude_l_wj", "kl_te_l_wj"),
+                     ("vrd_rightUpperArm", "vrd_rightLowerArm", "j_kata_r_wj_cu", "j_ude_r_wj"),
+                     ("vrd_leftUpperLeg", "vrd_leftLowerLeg", "j_momo_l_wj", "j_sune_l_wj")
+                 })
+        {
+            var avatar = Vector3.Normalize(P(avatarTo) - P(avatarFrom));
+            var stock = Vector3.Normalize(game.Bones[stockTo].Position - game.Bones[stockFrom].Position);
+            float angle = MathF.Acos(Math.Clamp(Vector3.Dot(avatar, stock), -1, 1)) * 180 / MathF.PI;
+            Assert.True(angle < 1, $"{avatarFrom} points {angle:0.0} degrees away from the stock limb");
+        }
+
+        // The avatar's arm in the file is a T-pose: at the stock rest pose it hangs lower.
+        var vrmArm = model.Nodes[model.Human("leftLowerArm")].World.Translation - model.Nodes[model.Human("leftUpperArm")].World.Translation;
+        Assert.True(MathF.Abs(vrmArm.Y) < 0.5f * vrmArm.Length(), "sample arm is not a T-pose");
+        Assert.True(P("vrd_leftLowerArm").Y < P("vrd_leftUpperArm").Y - 0.02f, "arm does not hang lower than a T-pose");
+
+        // Lengths stay the avatar's own.
+        Assert.Equal(Vector3.Distance(model.Nodes[model.Human("leftUpperArm")].World.Translation,
+                model.Nodes[model.Human("leftLowerArm")].World.Translation) * result.Scale,
+            Vector3.Distance(P("vrd_leftUpperArm"), P("vrd_leftLowerArm")), 3);
     }
 
     [Theory]
@@ -141,8 +176,10 @@ public class ConverterTests
         // A vertex bound to the upper arm moves with exactly the stock rotation delta.
         var upperArm = result.Body.Skin.Bones.First(x => x.Name == "vrd_leftUpperArm");
         var point = shoulder + new Vector3(0.05f, -0.02f, 0.01f);
+        // A vertex bound to the upper arm: first the rest-pose turn, then exactly the stock rotation delta.
+        var atRest = Vector3.Transform(point, restSimulator.SkinMatrix(upperArm));
         var moved = Vector3.Transform(point, posed.SkinMatrix(upperArm));
-        Assert.True(Vector3.Distance(shoulder + Vector3.Transform(point - shoulder, delta), moved) < 2e-3f);
+        Assert.True(Vector3.Distance(shoulder + Vector3.Transform(atRest - shoulder, delta), moved) < 2e-3f);
     }
 
     [Theory]
@@ -201,51 +238,43 @@ public class ConverterTests
         }
     }
 
-    [Theory]
-    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
-    public void RuntimeRetargetingReproducesTheBindPoseFromStockBones(string sample)
+    [Fact]
+    public void SkirtsGetLighterPhysicsAndCollideWithTheHipsAndLegs()
     {
+        const string sample = "VRM1_Constraint_Twist_Sample.vrm"; // the sample with a skirt
+        if (!Samples.All().Any(x => (string)x[0] == sample))
+            return;
         var model = VrmModel.Load(Samples.PathOf(sample));
         var game = SyntheticGame.Create();
-        var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64 }).Convert();
-        var strings = new MikuMikuLibrary.Objects.Extra.StringSet(result.Body.Skin).Strings;
-        Assert.Equal(strings.Count, result.ExTableCount);
-        Assert.NotEmpty(result.Retarget);
+        ConvertResult Run(PhysicsSettings physics) =>
+            new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Physics = physics }).Convert();
 
-        // The table as the game fills it in the bind pose: stock bones at their bind matrices.
-        var table = new Matrix4x4[strings.Count];
-        for (int i = 0; i < strings.Count; i++)
-            table[i] = game.Bones.TryGetValue(strings[i], out var reference) ? Inverse(reference.InverseBindPose) : Matrix4x4.Identity;
+        var result = Run(new PhysicsSettings());
+        var skirtParameters = result.SkinParameters.Parameters
+            .Where(x => x.Collisions.Any(c => c.Bone0.Name == "vrd_leftUpperLeg")).ToList();
+        Assert.NotEmpty(skirtParameters);
 
-        // Same steps as vrd_retarget: source rotation, position from the parent and the local offset.
-        foreach (var bone in result.Retarget)
+        foreach (var parameter in skirtParameters)
         {
-            var source = table[bone.Source];
-            var world = source with { M41 = 0, M42 = 0, M43 = 0 };
-            world.Translation = Vector3.Transform(bone.Local, table[bone.Parent]);
-            table[bone.Index] = world;
+            // The hips and both thighs are among the collisions, with a sensible size.
+            foreach (string bone in new[] { "vrd_hips", "vrd_leftUpperLeg", "vrd_rightUpperLeg" })
+            {
+                var capsule = parameter.Collisions.FirstOrDefault(c => c.Bone0.Name == bone && c.Type == 2);
+                Assert.NotNull(capsule);
+                Assert.InRange(capsule.Radius / result.Scale, 0.03f, 0.25f);
+            }
         }
 
-        foreach (var bone in result.Retarget)
-        {
-            var skinBone = result.Body.Skin.Bones.FirstOrDefault(x => x.Name == bone.Name);
-            if (skinBone == null)
-                continue; // not skinned (only a parent for others)
-            var expected = Inverse(skinBone.InverseBindPoseMatrix);
-            var actual = table[bone.Index];
-            Assert.True(Vector3.Distance(expected.Translation, actual.Translation) < 1e-4f, $"{bone.Name} position");
-            for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 3; c++)
-                Assert.True(MathF.Abs(Element(expected, r, c) - Element(actual, r, c)) < 1e-4f, $"{bone.Name} rotation");
-        }
+        // Hair chains don't get the body capsules.
+        Assert.Contains(result.SkinParameters.Parameters, x => x.Collisions.All(c => c.Bone0.Name != "vrd_leftUpperLeg"));
 
-        static Matrix4x4 Inverse(Matrix4x4 m) => Matrix4x4.Invert(m, out var inverse) ? inverse : throw new InvalidOperationException();
-        static float Element(Matrix4x4 m, int r, int c) => r switch
-        {
-            0 => c == 0 ? m.M11 : c == 1 ? m.M12 : m.M13,
-            1 => c == 0 ? m.M21 : c == 1 ? m.M22 : m.M23,
-            _ => c == 0 ? m.M31 : c == 1 ? m.M32 : m.M33
-        };
+        // The settings scale weight, stiffness and collision size.
+        var tuned = Run(new PhysicsSettings { SkirtWeight = 0.5f, SkirtStiffness = 1.5f, CollisionSize = 0.5f });
+        var before = skirtParameters[0];
+        var after = tuned.SkinParameters.Parameters.Single(x => x.Name == before.Name);
+        Assert.Equal(before.Force * 0.5f, after.Force, 5);
+        Assert.True(after.Stiffness > before.Stiffness || after.Stiffness == 0.9f);
+        Assert.True(after.Collisions[0].Radius < before.Collisions[0].Radius);
     }
 
     [Theory]
@@ -476,9 +505,8 @@ public class ConverterTests
 
                 Assert.Equal(result.Body.Id, morph.ReadUInt32());
                 Assert.Equal(result.ExTableCount, morph.ReadInt32());
-                int written = result.RuntimeRetarget ? result.Retarget.Count : 0;
-                Assert.Equal(written, morph.ReadInt32());
-                Assert.Equal(morph.BaseStream.Length - morph.BaseStream.Position, written * 24L);
+                Assert.Equal(0, morph.ReadInt32()); // no runtime retargeting
+                Assert.Equal(morph.BaseStream.Length, morph.BaseStream.Position);
 
                 // CI hands the file to the native lip sync test (tests/native/morph_test.c).
                 string copyTo = Environment.GetEnvironmentVariable("VROIDDIVA_MORPH_OUT");

@@ -75,7 +75,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 12; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings
+    public const int ManifestVersion = 13; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -282,20 +282,11 @@ public static class ModOutput
             }
         }
 
-        // Version 3: runtime retargeting (body object ID, EX table size, bones).
+        // Version 3 tail: body object ID, EX table size, and a bone count the DLL still reads
+        // (always 0: the game evaluates the constraint bones itself).
         writer.Write(result.Body.Id);
         writer.Write(result.ExTableCount);
-        var retarget = result.RuntimeRetarget ? result.Retarget : new List<RetargetBone>();
-        writer.Write(retarget.Count);
-        foreach (var bone in retarget)
-        {
-            writer.Write(bone.Index);
-            writer.Write(bone.Parent);
-            writer.Write(bone.Source);
-            writer.Write(bone.Local.X);
-            writer.Write(bone.Local.Y);
-            writer.Write(bone.Local.Z);
-        }
+        writer.Write(0);
     }
 
     public static string ObjectSetFileName(AvatarManifest manifest) => $"{manifest.ObjectSetName.ToLowerInvariant()}_obj.bin";

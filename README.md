@@ -30,6 +30,15 @@ name = Sakura (Summer)   # module name shown in the game
 character = RIN          # MIKU (default), RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO
 lip_sync = 1.0           # strength of the mouth blend shapes; 0 or off disables lip sync
 texture_size = 2048      # largest texture size; 1024 saves memory
+
+# physics (multipliers: 1 = default, 0.5 = half, 2 = double)
+skirt_weight = 1         # how strongly skirts are pulled down
+skirt_stiffness = 1      # how strongly skirts spring back to their shape
+hair_weight = 1
+hair_stiffness = 1
+other_weight = 1         # other swinging parts: bust, ribbons, hoods...
+other_stiffness = 1
+collision_size = 1       # size of the hip and leg collisions skirts slide over
 ```
 
 ### Material settings (per texture)
