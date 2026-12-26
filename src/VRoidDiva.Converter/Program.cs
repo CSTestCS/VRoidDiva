@@ -15,11 +15,12 @@ public sealed class AvatarSettings
     public string Character = "MIKU";
     public int MaxTextureSize = 2048;
     public float LipSync = 1.0f;
+    public MaterialSettings Materials = new();
 
     /// <summary>Reads avatars/&lt;model&gt;.txt (optional): "name = ...", "character = RIN", "texture_size = 1024".</summary>
     public static AvatarSettings Load(string vrmPath, string fallbackName)
     {
-        var settings = new AvatarSettings { Name = fallbackName };
+        var settings = new AvatarSettings { Name = fallbackName, Materials = MaterialSettings.Load(MaterialSettings.PathFor(vrmPath)) };
         string path = Path.ChangeExtension(vrmPath, ".txt");
         if (!File.Exists(path))
             return settings;
@@ -60,7 +61,8 @@ public sealed class AvatarSettings
     }
 
     public override string ToString() =>
-        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}|" +
+        System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Materials.Canonical())));
 }
 
 public static class Program
@@ -207,6 +209,7 @@ public static class Program
             foreach (string vrmPath in vrmFiles)
             {
                 string stem = Path.GetFileNameWithoutExtension(vrmPath);
+                EnsureMaterialSettings(vrmPath);
                 var settings = AvatarSettings.Load(vrmPath, stem);
                 string fingerprint = Fingerprint(vrmPath, settings);
 
@@ -252,7 +255,8 @@ public static class Program
                         : null;
                     var manifest = ConvertAvatar(vrmPath, settings, slot, game, modDirectory, ids, reuse);
                     validIds.Add(stem);
-                    manifest.Fingerprint = fingerprint;
+                    // Re-read: the conversion may have added sections for new textures (with the defaults it used).
+                    manifest.Fingerprint = Fingerprint(vrmPath, AvatarSettings.Load(vrmPath, stem));
 
                     if (existing != null)
                         DeleteFiles(modDirectory, existing.Files.Except(manifest.Files));
@@ -296,6 +300,15 @@ public static class Program
         string modDirectory, IdAllocator ids = null, AvatarManifest reuseIds = null)
     {
         var model = VrmModel.Load(vrmPath);
+        try
+        {
+            // Sections for textures that are new since the settings file was written (defaults).
+            MaterialSettings.WriteMissing(MaterialSettings.PathFor(vrmPath), model);
+        }
+        catch (IOException e)
+        {
+            Log($"  could not update the material settings: {e.Message}");
+        }
         Log($"  VRM {model.SpecVersion}, {model.Nodes.Count} nodes, {model.Primitives.Count} primitives, " +
             $"{model.SpringChains.Count} spring chains, {model.Expressions.Count} expressions");
 
@@ -346,6 +359,7 @@ public static class Program
             new ConvertOptions
             {
                 ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
+                Materials = settings.Materials,
                 DiagnosticVariants = false
             }, m => Log("  " + m));
         var result = converter.Convert();
@@ -373,6 +387,23 @@ public static class Program
         }
 
         throw new InvalidOperationException($"Too many avatars (the limit is {MaxSlots}).");
+    }
+
+    /// <summary>Creates avatars/&lt;model&gt;.materials.txt with the defaults the first time a model is seen.</summary>
+    private static void EnsureMaterialSettings(string vrmPath)
+    {
+        string path = MaterialSettings.PathFor(vrmPath);
+        if (File.Exists(path))
+            return;
+        try
+        {
+            if (MaterialSettings.WriteMissing(path, VrmModel.Load(vrmPath)))
+                Log($"Wrote material settings: {Path.GetFileName(path)}");
+        }
+        catch (Exception e)
+        {
+            Log($"Could not write {Path.GetFileName(path)}: {e.Message}");
+        }
     }
 
     private static string Fingerprint(string vrmPath, AvatarSettings settings)

@@ -32,6 +32,9 @@ public sealed class ConvertOptions
     /// </summary>
     public bool DiagnosticVariants;
 
+    /// <summary>Per-texture look settings (avatars/&lt;model&gt;.materials.txt).</summary>
+    public MaterialSettings Materials = new();
+
     /// <summary>Write the runtime retargeting table for VRoidDiva.dll (off: the game evaluates the constraints).</summary>
     public bool RuntimeRetarget;
 }
@@ -144,6 +147,7 @@ public sealed class AvatarConverter
     private readonly Dictionary<int, string> mHumanByNode = new();
     private readonly List<NodeBlock> mCopiedBlocks = new();
     private readonly HashSet<string> mRealBones = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(string Key, MaterialLook Look)> mMaterialLooks = new(); // per body material
     private readonly List<OsageBlock> mOsageBlocks = new();
     private readonly List<OsageSkinParameter> mOsageParameters = new();
 
@@ -864,15 +868,33 @@ public sealed class AvatarConverter
         var stockSkin = stockMaterials.FirstOrDefault(x => x.ShaderName == "SKIN");
         var stockCloth = stockMaterials.FirstOrDefault(x => x.ShaderName == "CLOTH") ??
                          stockMaterials.FirstOrDefault(x => x.ShaderName is not ("SKIN" or "EYEBALL" or "EYELENS" or "HAIR" or "TIGHTS"));
+        var summary = new List<string>();
         for (int i = 0; i < body.Materials.Count; i++)
         {
             var material = body.Materials[i];
-            body.Materials[i] = MeshFinisher.FromStock(material.ShaderName == "SKIN" ? stockSkin ?? stockCloth : stockCloth ?? stockSkin, material);
+            string shader = material.ShaderName;
+            var template = stockMaterials.FirstOrDefault(x => x.ShaderName == shader) ??
+                           (shader == "SKIN" ? stockSkin ?? stockCloth : stockCloth ?? stockSkin);
+            var finished = MeshFinisher.FromStock(template, material);
+
+            // Look settings: stock materials limit highlights with specular textures VRoid models lack,
+            // so the highlight strength is set here (much lower than stock by default).
+            var (key, look) = i < mMaterialLooks.Count ? mMaterialLooks[i] : ("", new MaterialLook());
+            float gloss = look.Gloss >= 0 ? look.Gloss : MaterialLook.DefaultGloss(finished.ShaderName);
+            finished.Specular = new Vector4(gloss, gloss, gloss, 1);
+            finished.Shininess = MathF.Pow(2, 1 + 7 * look.Sharpness);
+            var diffuse = finished.Diffuse;
+            finished.Diffuse = new Vector4(diffuse.X * look.Brightness, diffuse.Y * look.Brightness, diffuse.Z * look.Brightness, diffuse.W);
+            body.Materials[i] = finished;
+            summary.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}"));
         }
 
         if (stockMaterials.Count > 0)
             mLog($"Materials based on stock {stockSkin?.Name ?? "-"} (skin) and {stockCloth?.Name ?? "-"} (cloth); " +
                  $"vertex data matches {(stockMesh != null ? "the stock body" : "defaults")}");
+        foreach (string line in summary.Distinct())
+            mLog("  material " + line);
 
         if (body.Meshes.Count == 0)
             throw new InvalidDataException("The VRM contains no triangle geometry.");
@@ -1068,14 +1090,14 @@ public sealed class AvatarConverter
 
     private Material CreateMaterial(VrmMaterial source, TextureSet textureSet, Dictionary<(int, Vector4), Texture> cache)
     {
-        string name = source.Name.ToUpperInvariant();
-        bool skin = (name.Contains("SKIN") || name.Contains("FACE_") || name.Contains("_FACE") || name.Contains("BODY_") ||
-                     name.Contains("_BODY")) && !name.Contains("CLOTH");
+        var look = mOptions.Materials.For(MaterialSettings.KeyFor(mModel, source));
+        string shader = look.Shader == "auto" ? MaterialSettings.AutoShader(source.Name) : look.Shader.ToUpperInvariant();
+        mMaterialLooks.Add((MaterialSettings.KeyFor(mModel, source), look));
 
         var material = new Material
         {
             Name = Truncate(source.Name, 63),
-            ShaderName = skin ? "SKIN" : "CLOTH",
+            ShaderName = shader,
             Diffuse = new Vector4(1, 1, 1, source.BaseColor.W),
             Ambient = Vector4.One,
             Specular = new Vector4(0, 0, 0, 1),

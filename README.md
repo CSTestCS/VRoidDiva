@@ -32,6 +32,24 @@ lip_sync = 1.0           # strength of the mouth blend shapes; 0 or off disables
 texture_size = 2048      # largest texture size; 1024 saves memory
 ```
 
+### Material settings (per texture)
+
+The first time a model is converted, VRoidDiva writes `Sakura.materials.txt` next to it,
+with one section per texture of the model:
+
+```
+[Body_00_CLOTH]
+# used by: N00_001_01_Tops_01_CLOTH (auto shader: cloth)
+shader = auto        # auto, skin, cloth, hair or item
+gloss = 0.1          # shiny highlight strength: 0 = matte, 1 = very shiny
+sharpness = 0.5      # 0 = wide, soft highlight; 1 = small, sharp highlight
+brightness = 1       # 1 = texture colour unchanged, 0.8 = darker, 1.2 = lighter
+```
+
+Edit the values, save the file and start the game: the avatar is converted again. Delete
+a section, or the whole file, to go back to the defaults. Textures added to the model later
+get their own section with the defaults.
+
 ## What it does
 
 Everything is read from **your own** game installation at conversion time: the stock

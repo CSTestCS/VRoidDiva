@@ -177,7 +177,10 @@ public class ConverterTests
         {
             Directory.CreateDirectory(mod);
             var settings = new AvatarSettings { Name = "Test", MaxTextureSize = 256 };
-            var manifest = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod);
+            string vrm = Path.Combine(mod, Path.GetFileName(Samples.PathOf(sample))); // the converter writes beside it
+            File.Copy(Samples.PathOf(sample), vrm);
+            var manifest = Program.ConvertAvatar(vrm, settings, 3, game, mod);
+            Assert.True(File.Exists(MaterialSettings.PathFor(vrm)));
             Assert.NotNull(manifest.ItemTableEntryName);
             Assert.NotEmpty(manifest.CoverItems);
             Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
@@ -188,7 +191,7 @@ public class ConverterTests
             Assert.Null(manifest.BodyObjectName);
 
             // Reconverting with the same IDs keeps the placeholder item numbers.
-            var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
+            var again = Program.ConvertAvatar(vrm, settings, 3, game, mod, null, manifest);
             Assert.Equal(manifest.CoverItems.Select(x => x.Number), again.CoverItems.Select(x => x.Number));
         }
         finally
@@ -243,6 +246,85 @@ public class ConverterTests
             1 => c == 0 ? m.M21 : c == 1 ? m.M22 : m.M23,
             _ => c == 0 ? m.M31 : c == 1 ? m.M32 : m.M33
         };
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void MaterialSettingsFileControlsEachTexturesLook(string sample)
+    {
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        string dir = Path.Combine(Path.GetTempPath(), "vroiddiva-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "avatar.materials.txt");
+            Assert.True(MaterialSettings.WriteMissing(path, model));
+            Assert.False(MaterialSettings.WriteMissing(path, model)); // nothing new to add
+            var defaults = MaterialSettings.Load(path);
+            var keys = model.Materials.Select(x => MaterialSettings.KeyFor(model, x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            Assert.Equal(keys.Count, defaults.Looks.Count);
+
+            // The written defaults give the same materials as no file at all.
+            var game = SyntheticGame.Create();
+            var plain = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64 }).Convert();
+            var withFile = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Materials = defaults }).Convert();
+            Assert.Equal(plain.Body.Materials.Select(x => (x.ShaderName, x.Specular, x.Shininess, x.Diffuse)),
+                withFile.Body.Materials.Select(x => (x.ShaderName, x.Specular, x.Shininess, x.Diffuse)));
+
+            // Edit the first texture's section: matte, darker, hair shader.
+            string key = keys[0];
+            string text = File.ReadAllText(path);
+            int start = text.IndexOf($"[{key}]", StringComparison.Ordinal);
+            int end = text.IndexOf("\n[", start + 1, StringComparison.Ordinal);
+            string section = end < 0 ? text[start..] : text[start..end];
+            string edited = System.Text.RegularExpressions.Regex.Replace(section, "gloss = .*", "gloss = 0  # matte");
+            edited = edited.Replace("brightness = 1", "brightness = 0.5").Replace("shader = auto", "shader = hair");
+            File.WriteAllText(path, text.Replace(section, edited));
+
+            var changed = MaterialSettings.Load(path);
+            Assert.NotEqual(defaults.Canonical(), changed.Canonical());
+            var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Materials = changed }).Convert();
+            var affected = model.Materials.Select((m, i) => (m, i)).Where(x => MaterialSettings.KeyFor(model, x.m).Equals(key, StringComparison.OrdinalIgnoreCase))
+                .Select(x => x.m.Name).ToHashSet();
+            foreach (var material in result.Body.Materials)
+            {
+                var before = plain.Body.Materials.Single(x => x.Name == material.Name);
+                if (affected.Contains(material.Name))
+                {
+                    Assert.Equal("HAIR", material.ShaderName);
+                    Assert.Equal(0, material.Specular.X);
+                    Assert.Equal(before.Diffuse.X * 0.5f, material.Diffuse.X, 4);
+                }
+                else
+                    Assert.Equal((before.ShaderName, before.Specular, before.Diffuse), (material.ShaderName, material.Specular, material.Diffuse));
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void MaterialSettingsIgnoreBadValues()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "vroiddiva-test-" + Guid.NewGuid().ToString("N") + ".txt");
+        File.WriteAllText(path, "gloss = 0.3\n[a]\nshader = plastic\ngloss = 5\nsharpness = x\nbrightness=0.8 # darker\n[b]\n");
+        try
+        {
+            var settings = MaterialSettings.Load(path);
+            Assert.Equal(2, settings.Looks.Count);
+            var a = settings.For("A");
+            Assert.Equal("auto", a.Shader);
+            Assert.Equal(1, a.Gloss);
+            Assert.Equal(0.5f, a.Sharpness);
+            Assert.Equal(0.8f, a.Brightness);
+            Assert.Equal(-1, settings.For("missing").Gloss);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Theory]

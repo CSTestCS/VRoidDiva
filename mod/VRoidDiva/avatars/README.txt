@@ -26,6 +26,21 @@ MyAvatar.vrm, containing any of these lines:
 Changes take effect at the next game start.
 
 
+Material settings (per texture)
+-------------------------------
+The first conversion also writes MyAvatar.materials.txt next to MyAvatar.vrm, with
+one section per texture of the model, for example:
+
+    [Body_00_CLOTH]
+    shader = auto        auto, skin, cloth, hair or item
+    gloss = 0.1          shiny highlight: 0 = matte, 1 = very shiny
+    sharpness = 0.5      0 = wide, soft highlight; 1 = small, sharp highlight
+    brightness = 1       1 = unchanged, 0.8 = darker, 1.2 = lighter
+
+Edit the values with Notepad, save, and start the game: the avatar is converted
+again. Delete a section (or the file) to go back to the defaults.
+
+
 If something goes wrong
 -----------------------
 The file VRoidDiva.log in the mod folder (one level up) explains what happened
