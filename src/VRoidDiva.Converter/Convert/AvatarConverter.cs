@@ -33,12 +33,23 @@ public sealed class ConvertOptions
     public bool StockTestObject;
 }
 
+public sealed class RetargetBone
+{
+    public string Name;
+    public int Index, Parent, Source; // entries in the object's EX matrix table (MML string set order)
+    public Vector3 Local;              // position in the parent's bind frame
+}
+
 public sealed class ConvertResult
 {
     public ObjectSet ObjectSet;
     public DivaObject Body;
     public DivaObject Dummy;
     public DivaObject StockTest; // diagnostic copy of a stock object, or null
+
+    /// <summary>Bones VRoidDiva.dll computes at runtime (Mega Mix+ ignores constraint blocks), and the EX table size.</summary>
+    public List<RetargetBone> Retarget = new();
+    public int ExTableCount;
     public OsageSkinParameterSet SkinParameters;
     public float Scale;
     public bool Mirrored;
@@ -165,6 +176,7 @@ public sealed class AvatarConverter
         }
         objectSet.TextureIds.AddRange(objectSet.TextureSet.Textures.Select(x => x.Id));
 
+        BuildRetargetTable(body);
         mResult.ObjectSet = objectSet;
         mResult.Body = body;
         mResult.Dummy = dummy;
@@ -1105,6 +1117,31 @@ public sealed class AvatarConverter
 
         material.SortMaterialTextures();
         return material;
+    }
+
+    /// <summary>
+    /// The game keeps one world matrix per EX name, in the order of the skin's string set, and
+    /// fills those of stock bones; constraint-driven bones are left alone, so the DLL computes them.
+    /// </summary>
+    private void BuildRetargetTable(DivaObject body)
+    {
+        var strings = new MikuMikuLibrary.Objects.Extra.StringSet(body.Skin).Strings.ToList();
+        mResult.ExTableCount = strings.Count;
+        foreach (var ex in mExBones)
+        {
+            if (ex.Block is not ConstraintBlock constraint)
+                continue;
+            int index = strings.IndexOf(ex.Name), parent = strings.IndexOf(ex.ParentName), source = strings.IndexOf(constraint.SourceNodeName);
+            if (index < 0 || parent < 0 || source < 0)
+            {
+                mResult.Notes.Add($"'{ex.Name}' could not be set up for runtime retargeting.");
+                continue;
+            }
+
+            mResult.Retarget.Add(new RetargetBone { Name = ex.Name, Index = index, Parent = parent, Source = source, Local = ex.Block.Position });
+        }
+
+        mLog($"EX matrix table: {strings.Count} entries; {mResult.Retarget.Count} bones retargeted at runtime by VRoidDiva.dll");
     }
 
     /// <summary>An unchanged copy (via a save/load round trip) of the stock body object, renamed.</summary>

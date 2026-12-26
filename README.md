@@ -105,6 +105,12 @@ The mod has two parts:
   by its exact vertex positions and creates it as an updatable buffer. `OnFrame` then
   reads each performer's lip bones and rewrites the face vertices with the blended
   blend shapes. The converter writes the blend shapes to `morph/*.vdm`.
+  The DLL also does the retargeting: Mega Mix+ uses the FT object format and does not
+  evaluate the constraint blocks that make each avatar bone follow a stock bone, so every
+  frame `OnFrame` writes those bones' world matrices into the body object's EX matrix table
+  (the stock bone's rotation, at the avatar's own offset from its parent). The `.vdm` file
+  lists each bone's table entry, which follows MikuMikuLibrary's skin string set order. It
+  also hides the character's base head, which costume items do not replace.
   `src/VRoidDivaLoader/morph.c` holds the platform-independent part, which is tested by
   `tests/native/morph_test.c`.
 - `src/VRoidDiva.Converter` is the C# converter (`VRoidDivaConverter.exe`, self-contained),

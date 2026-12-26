@@ -6,7 +6,7 @@
 
 #define VRD_MAGIC 0x4D445256u /* "VRDM" */
 #define VRD_VERSION_MIN 1
-#define VRD_VERSION_MAX 2
+#define VRD_VERSION_MAX 3
 
 typedef struct reader
 {
@@ -78,10 +78,10 @@ int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
     if (version >= 2)
         avatar->object_set_id = read_u32(&r);
     avatar->mesh_count = read_u32(&r);
-    if (r.failed || avatar->mesh_count == 0 || avatar->mesh_count > 4096)
+    if (r.failed || (avatar->mesh_count == 0 && version < 3) || avatar->mesh_count > 4096)
         return -1;
 
-    avatar->meshes = (vrd_mesh *)calloc(avatar->mesh_count, sizeof(vrd_mesh));
+    avatar->meshes = (vrd_mesh *)calloc(avatar->mesh_count ? avatar->mesh_count : 1, sizeof(vrd_mesh));
     if (!avatar->meshes)
         return -1;
 
@@ -115,6 +115,33 @@ int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
         }
     }
 
+    if (!r.failed && version >= 3)
+    {
+        avatar->body_object_id = read_u32(&r);
+        avatar->table_count = read_u32(&r);
+        avatar->bone_count = read_u32(&r);
+        if (avatar->bone_count > 4096)
+            r.failed = 1;
+        if (!r.failed && avatar->bone_count)
+        {
+            avatar->bones = (vrd_bone *)calloc(avatar->bone_count, sizeof(vrd_bone));
+            if (!avatar->bones)
+                r.failed = 1;
+            for (j = 0; j < avatar->bone_count && !r.failed; j++)
+            {
+                vrd_bone *bone = &avatar->bones[j];
+                bone->index = read_u32(&r);
+                bone->parent = read_u32(&r);
+                bone->source = read_u32(&r);
+                for (k = 0; k < 3; k++)
+                    bone->local[k] = read_f32(&r);
+                if (bone->index >= avatar->table_count || bone->parent >= avatar->table_count ||
+                    bone->source >= avatar->table_count)
+                    r.failed = 1;
+            }
+        }
+    }
+
     if (r.failed)
     {
         vrd_free(avatar);
@@ -123,9 +150,44 @@ int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
     return 0;
 }
 
+int vrd_retarget(const vrd_avatar *avatar, float *table, uint32_t count)
+{
+    uint32_t b;
+    if (!avatar->bone_count || count != avatar->table_count)
+        return -1;
+
+    for (b = 0; b < avatar->bone_count; b++)
+    {
+        const vrd_bone *bone = &avatar->bones[b];
+        const float *parent = table + (size_t)bone->parent * 16;
+        const float *source = table + (size_t)bone->source * 16;
+        float *out = table + (size_t)bone->index * 16;
+        float position[3];
+        int row;
+
+        for (row = 0; row < 3; row++)
+            position[row] = parent[row * 4] * bone->local[0] + parent[row * 4 + 1] * bone->local[1] +
+                            parent[row * 4 + 2] * bone->local[2] + parent[row * 4 + 3];
+        for (row = 0; row < 3; row++)
+        {
+            out[row * 4] = source[row * 4];
+            out[row * 4 + 1] = source[row * 4 + 1];
+            out[row * 4 + 2] = source[row * 4 + 2];
+            out[row * 4 + 3] = position[row];
+        }
+        out[12] = 0;
+        out[13] = 0;
+        out[14] = 0;
+        out[15] = 1;
+    }
+    return (int)avatar->bone_count;
+}
+
 void vrd_free(vrd_avatar *avatar)
 {
     uint32_t m, k;
+    free(avatar->bones);
+    avatar->bones = NULL;
     if (avatar->meshes)
     {
         for (m = 0; m < avatar->mesh_count; m++)

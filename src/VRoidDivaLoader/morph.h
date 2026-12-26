@@ -28,6 +28,19 @@ typedef struct vrd_mouth
     float open_max;   /* largest opening seen, for normalisation */
 } vrd_mouth;
 
+/*
+ * A helper bone the game does not compute (Mega Mix+ ignores constraint blocks): its world matrix
+ * takes the stock source bone's rotation and sits at the bone's own offset from its parent,
+ * which keeps the avatar's proportions while following the stock animation.
+ */
+typedef struct vrd_bone
+{
+    uint32_t index;   /* entry in the object's EX matrix table */
+    uint32_t parent;  /* entry of the parent (computed earlier, or filled by the game) */
+    uint32_t source;  /* entry of the stock bone whose rotation is copied */
+    float local[3];   /* position in the parent's frame */
+} vrd_bone;
+
 typedef struct vrd_avatar
 {
     int32_t item_number;
@@ -36,6 +49,12 @@ typedef struct vrd_avatar
     uint32_t object_set_id; /* version 2+ */
     uint32_t mesh_count;
     vrd_mesh *meshes;
+
+    /* version 3+: runtime retargeting */
+    uint32_t body_object_id;
+    uint32_t table_count;  /* expected size of the EX matrix table */
+    uint32_t bone_count;
+    vrd_bone *bones;
 
     /* runtime state */
     vrd_mouth mouth;
@@ -75,6 +94,13 @@ void vrd_apply(const vrd_match *match, const void *original, void *out, const fl
  * gap: distance between the upper and lower lip bones; width: between the mouth corners.
  */
 void vrd_mouth_update(vrd_avatar *avatar, float gap, float width, float out[VRD_VISEMES]);
+
+/*
+ * Computes the avatar's retargeted bones in an EX matrix table (count matrices of 16 floats,
+ * rows with the translation in the fourth column). Returns the number of bones written, or -1
+ * if the table does not have the size the converter expected.
+ */
+int vrd_retarget(const vrd_avatar *avatar, float *table, uint32_t count);
 
 /* Moves the current weights toward the targets (dt in seconds). */
 void vrd_smooth(float weights[VRD_VISEMES], const float target[VRD_VISEMES], float dt);

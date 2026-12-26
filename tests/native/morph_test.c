@@ -233,8 +233,46 @@ static void test_real_file(const char *path)
         printf("%s mesh %u: %u vertices, %u morphed\n", path, m, mesh->vertex_count, mesh->morph_count);
         free(buffer);
     }
+
+    /* Version 3: runtime retargeting runs on a table of the expected size and fills every bone. */
+    CHECK(avatar.bone_count > 0 && avatar.table_count > avatar.bone_count);
+    if (avatar.bone_count && avatar.table_count)
+    {
+        float *table = calloc(avatar.table_count, 64);
+        uint32_t b;
+        CHECK(vrd_retarget(&avatar, table, avatar.table_count - 1) == -1);
+        CHECK(vrd_retarget(&avatar, table, avatar.table_count) == (int)avatar.bone_count);
+        for (b = 0; b < avatar.bone_count; b++)
+            CHECK(table[avatar.bones[b].index * 16 + 15] == 1);
+        printf("%s: %u retargeted bones in a table of %u\n", path, avatar.bone_count, avatar.table_count);
+        free(table);
+    }
     vrd_free(&avatar);
     free(data);
+}
+
+/* Retarget math: rotation from the source, position from the parent and the local offset. */
+static void test_retarget(void)
+{
+    vrd_avatar avatar;
+    vrd_bone bones[2] = {{2, 0, 1, {0, 1, 0}}, {3, 2, 1, {0, 0, 2}}};
+    float table[4 * 16] = {0};
+    /* parent (entry 0): translated to (5, 10, 0), rotated 90 degrees about Z (x -> y) */
+    float parent[16] = {0, -1, 0, 5, 1, 0, 0, 10, 0, 0, 1, 0, 0, 0, 0, 1};
+    /* source (entry 1): rotated 90 degrees about X, translated far away (ignored) */
+    float source[16] = {1, 0, 0, 100, 0, 0, -1, 100, 0, 1, 0, 100, 0, 0, 0, 1};
+    memset(&avatar, 0, sizeof(avatar));
+    avatar.bones = bones;
+    avatar.bone_count = 2;
+    avatar.table_count = 4;
+    memcpy(table, parent, sizeof(parent));
+    memcpy(table + 16, source, sizeof(source));
+    CHECK(vrd_retarget(&avatar, table, 4) == 2);
+    /* bone 2: parent maps (0,1,0) to (5-1, 10, 0) */
+    CHECK(fabsf(table[2 * 16 + 3] - 4) < 1e-6f && fabsf(table[2 * 16 + 7] - 10) < 1e-6f && fabsf(table[2 * 16 + 11]) < 1e-6f);
+    CHECK(table[2 * 16 + 6] == -1 && table[2 * 16 + 9] == 1 && table[2 * 16 + 15] == 1);
+    /* bone 3: parent is bone 2 (source rotation about X): (0,0,2) -> (0,-2,0) from (4,10,0) */
+    CHECK(fabsf(table[3 * 16 + 3] - 4) < 1e-6f && fabsf(table[3 * 16 + 7] - 8) < 1e-6f && fabsf(table[3 * 16 + 11]) < 1e-6f);
 }
 
 int main(int argc, char **argv)
@@ -246,6 +284,7 @@ int main(int argc, char **argv)
     test_find_and_apply(56, 20, 1024);
     test_mouth();
     test_corrupt();
+    test_retarget();
     for (i = 1; i < argc; i++)
         test_real_file(argv[i]);
     printf(failures ? "%d failure(s)\n" : "all morph tests passed\n", failures);

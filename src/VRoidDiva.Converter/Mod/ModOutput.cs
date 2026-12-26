@@ -74,7 +74,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 8; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic
+    public const int ManifestVersion = 9; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -216,7 +216,7 @@ public static class ModOutput
             manifest.Files.Add(skpRelative);
         }
 
-        if (result.LipSync && result.Morphs.Count > 0)
+        // Always written: it carries the runtime retargeting as well as the blend shapes.
         {
             string morphRelative = MorphPath(manifest);
             WriteMorphs(Path.Combine(modDirectory, morphRelative), manifest, result);
@@ -231,13 +231,15 @@ public static class ModOutput
     public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
 
     public const uint MorphMagic = 0x4D445256; // "VRDM"
-    public const int MorphVersion = 2;
+    public const int MorphVersion = 3;
 
     /// <summary>
     /// Writes the blend shape file VRoidDiva.dll reads (little endian):
     /// "VRDM", version, item number, chara index, rest lip gap, rest lip width, object set ID, mesh count, then per
     /// mesh: vertex count, positions (float3 × count), morphed vertex count, morphed vertex indices,
-    /// and float3 deltas for A, I, U, E, O (each × morphed count).
+    /// and float3 deltas for A, I, U, E, O (each × morphed count); then (version 3) the body object ID,
+    /// the EX matrix table size, the retargeted bone count and per bone: table entry, parent entry,
+    /// source entry and position in the parent's frame (float3).
     /// </summary>
     public static void WriteMorphs(string path, AvatarManifest manifest, ConvertResult result)
     {
@@ -250,9 +252,10 @@ public static class ModOutput
         writer.Write(result.MouthRestGap);
         writer.Write(result.MouthRestWidth);
         writer.Write(manifest.ObjectSetId);
-        writer.Write(result.Morphs.Count);
+        var morphs = result.LipSync ? result.Morphs : new List<MorphMesh>();
+        writer.Write(morphs.Count);
 
-        foreach (var morph in result.Morphs)
+        foreach (var morph in morphs)
         {
             writer.Write(morph.Positions.Length);
             foreach (var p in morph.Positions)
@@ -275,6 +278,20 @@ public static class ModOutput
                     writer.Write(d.Z);
                 }
             }
+        }
+
+        // Version 3: runtime retargeting (body object ID, EX table size, bones).
+        writer.Write(result.Body.Id);
+        writer.Write(result.ExTableCount);
+        writer.Write(result.Retarget.Count);
+        foreach (var bone in result.Retarget)
+        {
+            writer.Write(bone.Index);
+            writer.Write(bone.Parent);
+            writer.Write(bone.Source);
+            writer.Write(bone.Local.X);
+            writer.Write(bone.Local.Y);
+            writer.Write(bone.Local.Z);
         }
     }
 

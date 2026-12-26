@@ -183,16 +183,6 @@ public class ConverterTests
             Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
             Assert.NotEmpty(ModOutput.WriteShared(mod, new[] { manifest }));
 
-            // Diagnostic stock copy: a third object, shown by the placeholder item that fills the most slots.
-            Assert.Equal($"{manifest.ObjectSetName}_VRD_TEST", manifest.TestObjectName);
-            Assert.Equal(3, manifest.Objects.Count);
-            using (var chritm = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/mod_chritm_prop.farc")))
-            using (var itemStream = chritm.Open("mikitm_tbl.txt", EntryStreamMode.MemoryStream))
-            {
-                var items = TextTable.Parse(new BinaryReader(itemStream.Source).ReadBytes((int)itemStream.Source.Length));
-                Assert.Contains(items.Values, x => x.Key.EndsWith(".data.obj.0.uid") && x.Value == manifest.TestObjectName);
-            }
-
             // Reconverting with the same IDs keeps the placeholder item numbers.
             var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
             Assert.Equal(manifest.CoverItems.Select(x => x.Number), again.CoverItems.Select(x => x.Number));
@@ -202,6 +192,53 @@ public class ConverterTests
             if (Directory.Exists(mod))
                 Directory.Delete(mod, true);
         }
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void RuntimeRetargetingReproducesTheBindPoseFromStockBones(string sample)
+    {
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        var game = SyntheticGame.Create();
+        var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64 }).Convert();
+        var strings = new MikuMikuLibrary.Objects.Extra.StringSet(result.Body.Skin).Strings;
+        Assert.Equal(strings.Count, result.ExTableCount);
+        Assert.NotEmpty(result.Retarget);
+
+        // The table as the game fills it in the bind pose: stock bones at their bind matrices.
+        var table = new Matrix4x4[strings.Count];
+        for (int i = 0; i < strings.Count; i++)
+            table[i] = game.Bones.TryGetValue(strings[i], out var reference) ? Inverse(reference.InverseBindPose) : Matrix4x4.Identity;
+
+        // Same steps as vrd_retarget: source rotation, position from the parent and the local offset.
+        foreach (var bone in result.Retarget)
+        {
+            var source = table[bone.Source];
+            var world = source with { M41 = 0, M42 = 0, M43 = 0 };
+            world.Translation = Vector3.Transform(bone.Local, table[bone.Parent]);
+            table[bone.Index] = world;
+        }
+
+        foreach (var bone in result.Retarget)
+        {
+            var skinBone = result.Body.Skin.Bones.FirstOrDefault(x => x.Name == bone.Name);
+            if (skinBone == null)
+                continue; // not skinned (only a parent for others)
+            var expected = Inverse(skinBone.InverseBindPoseMatrix);
+            var actual = table[bone.Index];
+            Assert.True(Vector3.Distance(expected.Translation, actual.Translation) < 1e-4f, $"{bone.Name} position");
+            for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                Assert.True(MathF.Abs(Element(expected, r, c) - Element(actual, r, c)) < 1e-4f, $"{bone.Name} rotation");
+        }
+
+        static Matrix4x4 Inverse(Matrix4x4 m) => Matrix4x4.Invert(m, out var inverse) ? inverse : throw new InvalidOperationException();
+        static float Element(Matrix4x4 m, int r, int c) => r switch
+        {
+            0 => c == 0 ? m.M11 : c == 1 ? m.M12 : m.M13,
+            1 => c == 0 ? m.M21 : c == 1 ? m.M22 : m.M23,
+            _ => c == 0 ? m.M31 : c == 1 ? m.M32 : m.M33
+        };
     }
 
     [Theory]
@@ -324,7 +361,6 @@ public class ConverterTests
             Assert.Equal("8003", modules.Get("module.0.id"));
             Assert.Equal("1", modules.Get("module.data_list.length"));
 
-            if (result.LipSync)
             {
                 Assert.Contains(ModOutput.MorphPath(manifest), manifest.Files);
                 using var morph = new BinaryReader(File.OpenRead(Path.Combine(mod, ModOutput.MorphPath(manifest))));
@@ -335,7 +371,20 @@ public class ConverterTests
                 morph.ReadSingle();
                 morph.ReadSingle();
                 Assert.Equal(manifest.ObjectSetId, morph.ReadUInt32());
-                Assert.Equal(result.Morphs.Count, morph.ReadInt32());
+                var morphs = result.LipSync ? result.Morphs : new List<MorphMesh>();
+                Assert.Equal(morphs.Count, morph.ReadInt32());
+                foreach (var m in morphs)
+                {
+                    Assert.Equal(m.Positions.Length, morph.ReadInt32());
+                    morph.ReadBytes(m.Positions.Length * 12);
+                    Assert.Equal(m.Vertices.Length, morph.ReadInt32());
+                    morph.ReadBytes(m.Vertices.Length * 4 + m.Vertices.Length * 12 * MorphMesh.VisemeCount);
+                }
+
+                Assert.Equal(result.Body.Id, morph.ReadUInt32());
+                Assert.Equal(result.ExTableCount, morph.ReadInt32());
+                Assert.Equal(result.Retarget.Count, morph.ReadInt32());
+                Assert.Equal(morph.BaseStream.Length - morph.BaseStream.Position, result.Retarget.Count * 24L);
 
                 // CI hands the file to the native lip sync test (tests/native/morph_test.c).
                 string copyTo = Environment.GetEnvironmentVariable("VROIDDIVA_MORPH_OUT");

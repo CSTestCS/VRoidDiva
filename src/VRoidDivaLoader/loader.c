@@ -256,8 +256,9 @@ static void load_morphs(void)
             }
             if (vrd_load(bytes, size, &g_avatars[g_avatar_count]) == 0)
             {
-                runtime_log("loaded %ls: item %d, %u meshes with mouth blend shapes", data.cFileName,
-                            g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count);
+                runtime_log("loaded %ls: item %d, %u meshes with mouth blend shapes, %u retargeted bones (EX table %u)",
+                            data.cFileName, g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count,
+                            g_avatars[g_avatar_count].bone_count, g_avatars[g_avatar_count].table_count);
                 g_avatar_count++;
             }
             else
@@ -613,6 +614,117 @@ static void hide_base_head(uintptr_t rob, uint16_t object_set_id, int log)
         runtime_log("  base head (slot 1, object %u/%u) hidden", info[1], info[0]);
 }
 
+#define ITEM_EQUIP_OBJECT_EX_MATS 0x108 /* std::vector<mat4>: one world matrix per EX name */
+
+/*
+ * Mega Mix+ ignores constraint blocks, so the avatar's retargeted bones are computed here, in the
+ * body object's EX matrix table, every frame (from the stock bones the game has filled in).
+ */
+static void retarget_body(uintptr_t rob, vrd_avatar *avatar, int log)
+{
+    static float *table;
+    static size_t capacity;
+    uintptr_t equip = 0, objects = 0, vec[2];
+    size_t count, b;
+    int slot, done;
+
+    if (!avatar->bone_count || !read_memory(rob + ROB_ITEM_EQUIP, &equip, sizeof(equip)) || !equip ||
+        !read_memory(equip + ITEM_EQUIP_OBJECTS, &objects, sizeof(objects)) || !objects)
+        return;
+
+    for (slot = 0; slot < 31; slot++)
+    {
+        uintptr_t object = objects + (uintptr_t)slot * ITEM_EQUIP_OBJECT_SIZE;
+        uint16_t info[2];
+        if (!read_memory(object + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)) || info[1] != (uint16_t)avatar->object_set_id ||
+            info[0] != (uint16_t)avatar->body_object_id)
+            continue;
+        if (!read_memory(object + ITEM_EQUIP_OBJECT_EX_MATS, vec, sizeof(vec)) || !vec[0] || vec[1] < vec[0])
+            return;
+
+        count = (vec[1] - vec[0]) / 64;
+        if (count != avatar->table_count)
+        {
+            if (log)
+                runtime_log("  retargeting skipped: the body's EX table has %u entries, %u expected", (unsigned)count,
+                            avatar->table_count);
+            return;
+        }
+        if (capacity < count)
+        {
+            float *grown = (float *)realloc(table, count * 64);
+            if (!grown)
+                return;
+            table = grown;
+            capacity = count;
+        }
+        if (!read_memory(vec[0], table, count * 64))
+            return;
+
+        done = vrd_retarget(avatar, table, (uint32_t)count);
+        for (b = 0; done > 0 && b < avatar->bone_count; b++)
+        {
+            uint32_t index = avatar->bones[b].index;
+            WriteProcessMemory(GetCurrentProcess(), (void *)(vec[0] + (uintptr_t)index * 64), table + (size_t)index * 16, 64, NULL);
+        }
+        if (log)
+        {
+            const float *m = table + (size_t)avatar->bones[0].index * 16;
+            runtime_log("  retargeting %d bones in slot %d's EX table (%u entries); first bone at (%.3f, %.3f, %.3f)", done, slot,
+                        (unsigned)count, m[3], m[7], m[11]);
+        }
+        return;
+    }
+
+    if (log)
+        runtime_log("  retargeting skipped: the body object (%u/%u) is not worn", avatar->object_set_id, avatar->body_object_id);
+}
+
+/* Per frame, for every performer wearing an avatar: hide the base head and retarget the body. */
+static void update_bodies(void)
+{
+    int a, i, k;
+    for (a = 0; a < g_avatar_count; a++)
+    {
+        vrd_avatar *avatar = &g_avatars[a];
+        for (i = 0; i < ROB_CHARA_COUNT; i++)
+        {
+            uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)i * ROB_CHARA_SIZE;
+            int32_t chara, items[ROB_ITEM_COS_COUNT];
+            uint8_t flags;
+            int wears = 0;
+            static uint8_t logged[64][ROB_CHARA_COUNT];
+
+            if (!read_memory(rob + ROB_CHARA_INDEX, &chara, 4) || chara != avatar->chara_index ||
+                !read_memory(rob + ROB_DATA_FLAGS, &flags, 1) || !(flags & 1) ||
+                !read_memory(rob + ROB_ITEM_COS, items, sizeof(items)))
+            {
+                if (a < 64)
+                    logged[a][i] = 0;
+                continue;
+            }
+            for (k = 0; k < ROB_ITEM_COS_COUNT; k++)
+                wears |= items[k] == avatar->item_number;
+            if (!wears)
+            {
+                if (a < 64)
+                    logged[a][i] = 0;
+                continue;
+            }
+
+            {
+                int log = a < 64 && !logged[a][i];
+                if (log)
+                    runtime_log("performer %d wears avatar item %d", i, avatar->item_number);
+                hide_base_head(rob, (uint16_t)avatar->object_set_id, log);
+                retarget_body(rob, avatar, log);
+                if (a < 64)
+                    logged[a][i] = 1;
+            }
+        }
+    }
+}
+
 static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
 {
     uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)index * ROB_CHARA_SIZE;
@@ -646,7 +758,6 @@ static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, floa
         runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, avatar->item_number, list);
         log_equipment(rob, (uint16_t)avatar->object_set_id);
     }
-    hide_base_head(rob, (uint16_t)avatar->object_set_id, !avatar->on_stage);
 
     if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||
         !bone_position((void *)rob, BONE_TL_KUTI_L_WJ, left) || !bone_position((void *)rob, BONE_TL_KUTI_R_WJ, right))
@@ -1109,6 +1220,7 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
     dt = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)frequency.QuadPart) : 0.016f;
     last = now;
 
+    update_bodies();
     update_mouths(dt);
     if (g_buffer_count > 0)
         update_buffers();
