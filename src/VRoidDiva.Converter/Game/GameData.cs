@@ -297,6 +297,17 @@ public sealed class GameData : IDisposable
                $"Top folders: {string.Join(", ", roots)}.";
     }
 
+    /// <summary>One file inside a farc archive of the game (DIVAFILE-wrapped ones decrypted), or null.</summary>
+    public byte[] ReadArchiveEntry(string romPath, string entryName)
+    {
+        var bytes = ReadFile(romPath);
+        if (bytes == null)
+            return null;
+        using var farc = OpenFarc(bytes);
+        string name = farc.FileNames.FirstOrDefault(x => x.Equals(entryName, StringComparison.OrdinalIgnoreCase));
+        return name == null ? null : ReadEntry(farc, name);
+    }
+
     public byte[] ReadFile(string romPath)
     {
         if (!mFiles.TryGetValue(romPath, out var file))

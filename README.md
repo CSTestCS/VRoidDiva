@@ -41,6 +41,15 @@ other_stiffness = 1
 collision_size = 1       # size of the hip and leg collisions skirts slide over
 ```
 
+### Module image
+
+Put a PNG with the same name next to the model (`Sakura.png` next to `Sakura.vrm`) and it
+becomes the module's picture on the module select screen. Any size works: it is scaled to
+fit the game's module image without cropping or stretching (transparent margins fill the
+rest). The exact size the game uses is read from your own game files and written to
+`VRoidDiva.log` (a line starting with `Module images:`); a PNG of that size, or a larger
+one with the same shape, looks sharpest.
+
 ### Material settings (per texture)
 
 The first time a model is converted, VRoidDiva writes `Sakura.materials.txt` next to it,

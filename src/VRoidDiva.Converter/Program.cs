@@ -395,9 +395,43 @@ public static class Program
             Log("  note: " + note);
 
         ModOutput.WriteAvatarFiles(modDirectory, manifest, result);
+        WriteModuleImage(vrmPath, manifest, game, modDirectory, ids, reuseIds);
         Log($"  done: module {manifest.ModuleId}, object set {manifest.ObjectSetName}, " +
             $"{result.MappedBones} bones retargeted, {result.OsageChains} physics chains, lip sync {(result.LipSync ? "on" : "off")}");
         return manifest;
+    }
+
+    private static ModuleImage.Template sImageTemplate;
+    private static GameData sImageTemplateGame;
+
+    /// <summary>avatars/&lt;model&gt;.png → the module's picture on the module select screen.</summary>
+    private static void WriteModuleImage(string vrmPath, AvatarManifest manifest, GameData game, string modDirectory,
+        IdAllocator ids, AvatarManifest reuseIds)
+    {
+        string png = ModuleImage.PngPathFor(vrmPath);
+        if (!File.Exists(png))
+        {
+            Log($"  no module image ({Path.GetFileName(png)} not found)");
+            return;
+        }
+
+        if (sImageTemplateGame != game)
+        {
+            int stockModule = int.TryParse(manifest.ModuleTemplate.GetValueOrDefault("id"), out int id) ? id : 0;
+            sImageTemplate = ModuleImage.FindTemplate(game, stockModule, m => Log("  " + m));
+            sImageTemplateGame = game;
+        }
+
+        if (sImageTemplate == null)
+            return;
+
+        var previous = reuseIds?.ModuleImage;
+        bool keep = previous != null && (ids == null || ids.AreSpriteIdsFree(previous));
+        uint setId = keep ? previous.SetId : (uint)(ids?.TakeSpriteSet() ?? 0x7F00 + manifest.Slot);
+        uint spriteId = keep ? previous.SpriteId : (uint)(ids?.TakeSprite() ?? 0x7F000 + manifest.Slot * 2);
+        uint textureId = keep ? previous.TextureId : (uint)(ids?.TakeSprite() ?? 0x7F000 + manifest.Slot * 2 + 1);
+        manifest.ModuleImage = ModuleImage.Write(modDirectory, png, manifest.ModuleId, sImageTemplate, setId, spriteId, textureId,
+            manifest.Files, m => Log(m));
     }
 
     private static int PickSlot(string stem, IEnumerable<AvatarManifest> existing)
@@ -437,7 +471,9 @@ public static class Program
         using (var stream = File.OpenRead(vrmPath))
         {
             var hash = sha.ComputeHash(stream);
-            return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}";
+            string png = ModuleImage.PngPathFor(vrmPath);
+            string image = File.Exists(png) ? System.Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(png))) : "-";
+            return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}|{image}";
         }
     }
 

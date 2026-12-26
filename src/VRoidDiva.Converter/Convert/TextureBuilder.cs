@@ -60,6 +60,79 @@ public sealed class RgbaImage
         return result;
     }
 
+    /// <summary>Rows bottom to top (sprite textures are stored upside down).</summary>
+    public RgbaImage FlippedVertically()
+    {
+        var result = new RgbaImage(Width, Height);
+        for (int y = 0; y < Height; y++)
+            Buffer.BlockCopy(Pixels, y * Width * 4, result.Pixels, (Height - 1 - y) * Width * 4, Width * 4);
+        return result;
+    }
+
+    /// <summary>
+    /// Scales the image to fit inside width x height without cropping or stretching, centred on a
+    /// transparent canvas of that size. Down-scaling averages the covered pixels (weighted by alpha).
+    /// </summary>
+    public RgbaImage FitInto(int width, int height)
+    {
+        var result = new RgbaImage(width, height);
+        float scale = MathF.Min((float)width / Width, (float)height / Height);
+        int w = Math.Max(1, (int)MathF.Round(Width * scale)), h = Math.Max(1, (int)MathF.Round(Height * scale));
+        int left = (width - w) / 2, top = (height - h) / 2;
+        float sx = (float)Width / w, sy = (float)Height / h;
+
+        for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            double r = 0, g = 0, b = 0, a = 0, n = 0;
+            if (sx > 1 || sy > 1)
+            {
+                // Area average over the source pixels this pixel covers.
+                int x0 = (int)(x * sx), x1 = Math.Max(x0 + 1, (int)MathF.Ceiling((x + 1) * sx));
+                int y0 = (int)(y * sy), y1 = Math.Max(y0 + 1, (int)MathF.Ceiling((y + 1) * sy));
+                for (int yy = y0; yy < Math.Min(y1, Height); yy++)
+                for (int xx = x0; xx < Math.Min(x1, Width); xx++)
+                {
+                    int i = (yy * Width + xx) * 4;
+                    double alpha = Pixels[i + 3];
+                    r += Pixels[i] * alpha;
+                    g += Pixels[i + 1] * alpha;
+                    b += Pixels[i + 2] * alpha;
+                    a += alpha;
+                    n++;
+                }
+            }
+            else
+            {
+                // Bilinear for enlarging.
+                float fx = Math.Clamp((x + 0.5f) * sx - 0.5f, 0, Width - 1), fy = Math.Clamp((y + 0.5f) * sy - 0.5f, 0, Height - 1);
+                int ix = (int)fx, iy = (int)fy, jx = Math.Min(ix + 1, Width - 1), jy = Math.Min(iy + 1, Height - 1);
+                float tx = fx - ix, ty = fy - iy;
+                foreach (var (px, py, weight) in new[] { (ix, iy, (1 - tx) * (1 - ty)), (jx, iy, tx * (1 - ty)), (ix, jy, (1 - tx) * ty), (jx, jy, tx * ty) })
+                {
+                    int i = (py * Width + px) * 4;
+                    double alpha = Pixels[i + 3] * weight;
+                    r += Pixels[i] * alpha;
+                    g += Pixels[i + 1] * alpha;
+                    b += Pixels[i + 2] * alpha;
+                    a += alpha;
+                    n += weight;
+                }
+            }
+
+            int o = ((top + y) * width + left + x) * 4;
+            if (a > 0)
+            {
+                result.Pixels[o] = (byte)Math.Round(r / a);
+                result.Pixels[o + 1] = (byte)Math.Round(g / a);
+                result.Pixels[o + 2] = (byte)Math.Round(b / a);
+            }
+            result.Pixels[o + 3] = (byte)Math.Round(a / n);
+        }
+
+        return result;
+    }
+
     /// <summary>Returns a copy with each channel multiplied by the given factor (0..1).</summary>
     public RgbaImage Tinted(float r, float g, float b, float a)
     {
@@ -85,7 +158,7 @@ public sealed class RgbaImage
 /// </summary>
 public static class TextureBuilder
 {
-    public static Texture Build(RgbaImage image, string name, uint id, int maxSize, bool? alpha = null)
+    public static Texture Build(RgbaImage image, string name, uint id, int maxSize, bool? alpha = null, bool mipmaps = true)
     {
         while (image.Width > maxSize || image.Height > maxSize)
             image = image.HalfSize();
@@ -94,7 +167,7 @@ public static class TextureBuilder
         var format = hasAlpha ? TextureFormat.DXT5 : TextureFormat.DXT1;
 
         int mipCount = 1;
-        for (int size = Math.Max(image.Width, image.Height); size > 1; size >>= 1)
+        for (int size = Math.Max(image.Width, image.Height); mipmaps && size > 1; size >>= 1)
             mipCount++;
 
         var texture = new Texture(image.Width, image.Height, format, 1, mipCount)

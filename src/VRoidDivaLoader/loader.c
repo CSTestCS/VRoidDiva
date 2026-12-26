@@ -303,6 +303,7 @@ typedef struct tracked_buffer
     tracked_mesh meshes[MAX_MESHES_PER_BUFFER];
     float applied[MAX_MESHES_PER_BUFFER][VRD_VISEMES];
     int updates;
+    int filled; /* dynamic: the whole buffer has been written once */
 } tracked_buffer;
 
 static CRITICAL_SECTION g_lock;
@@ -669,73 +670,7 @@ static void hide_base_head(uintptr_t rob, uint16_t object_set_id, int log)
         runtime_log("  base head (slot 1, object %u/%u) hidden", info[1], info[0]);
 }
 
-#define ITEM_EQUIP_OBJECT_EX_MATS 0x108 /* std::vector<mat4>: one world matrix per EX name */
-
-/*
- * Mega Mix+ ignores constraint blocks, so the avatar's retargeted bones are computed here, in the
- * body object's EX matrix table, every frame (from the stock bones the game has filled in).
- */
-static void retarget_body(uintptr_t rob, vrd_avatar *avatar, int log)
-{
-    static float *table;
-    static size_t capacity;
-    uintptr_t equip = 0, objects = 0, vec[2];
-    size_t count, b;
-    int slot, done;
-
-    if (!avatar->bone_count || !read_memory(rob + ROB_ITEM_EQUIP, &equip, sizeof(equip)) || !equip ||
-        !read_memory(equip + ITEM_EQUIP_OBJECTS, &objects, sizeof(objects)) || !objects)
-        return;
-
-    for (slot = 0; slot < 31; slot++)
-    {
-        uintptr_t object = objects + (uintptr_t)slot * ITEM_EQUIP_OBJECT_SIZE;
-        uint16_t info[2];
-        if (!read_memory(object + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)) || info[1] != (uint16_t)avatar->object_set_id ||
-            info[0] != (uint16_t)avatar->body_object_id)
-            continue;
-        if (!read_memory(object + ITEM_EQUIP_OBJECT_EX_MATS, vec, sizeof(vec)) || !vec[0] || vec[1] < vec[0])
-            return;
-
-        count = (vec[1] - vec[0]) / 64;
-        if (count != avatar->table_count)
-        {
-            if (log)
-                runtime_log("  retargeting skipped: the body's EX table has %u entries, %u expected", (unsigned)count,
-                            avatar->table_count);
-            return;
-        }
-        if (capacity < count)
-        {
-            float *grown = (float *)realloc(table, count * 64);
-            if (!grown)
-                return;
-            table = grown;
-            capacity = count;
-        }
-        if (!read_memory(vec[0], table, count * 64))
-            return;
-
-        done = vrd_retarget(avatar, table, (uint32_t)count);
-        for (b = 0; done > 0 && b < avatar->bone_count; b++)
-        {
-            uint32_t index = avatar->bones[b].index;
-            WriteProcessMemory(GetCurrentProcess(), (void *)(vec[0] + (uintptr_t)index * 64), table + (size_t)index * 16, 64, NULL);
-        }
-        if (log)
-        {
-            const float *m = table + (size_t)avatar->bones[0].index * 16;
-            runtime_log("  retargeting %d bones in slot %d's EX table (%u entries); first bone at (%.3f, %.3f, %.3f)", done, slot,
-                        (unsigned)count, m[3], m[7], m[11]);
-        }
-        return;
-    }
-
-    if (log)
-        runtime_log("  retargeting skipped: the body object (%u/%u) is not worn", avatar->object_set_id, avatar->body_object_id);
-}
-
-/* Per frame, for every performer wearing an avatar: hide the base head and retarget the body. */
+/* Per frame, for every performer wearing an avatar: hide the base head. */
 static void update_bodies(void)
 {
     int a, i, k;
@@ -772,7 +707,6 @@ static void update_bodies(void)
                 if (log)
                     runtime_log("performer %d wears avatar item %d", i, avatar->item_number);
                 hide_base_head(rob, (uint16_t)avatar->object_set_id, log);
-                retarget_body(rob, avatar, log);
                 if (a < 64)
                     logged[a][i] = 1;
             }
@@ -913,16 +847,27 @@ static void update_buffers(void)
 
         if (t->dynamic)
         {
+            /* Whole buffer once (discard), then only the mouth vertices (no-overwrite): the buffer
+             * can hold the whole body, and rewriting all of it every frame is slow. */
             D3D11_MAPPED_SUBRESOURCE mapped;
-            if (FAILED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)t->buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            int whole = !t->filled;
+            if (!whole && FAILED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)t->buffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped)))
+            {
+                t->filled = 0; /* not allowed here: rewrite it whole every time */
+                whole = 1;
+            }
+            if (whole && FAILED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)t->buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
                 continue;
-            memcpy(mapped.pData, t->full, t->size);
+            if (whole)
+                memcpy(mapped.pData, t->full, t->size);
             for (i = 0; i < t->mesh_count; i++)
             {
                 tracked_mesh *m = &t->meshes[i];
                 vrd_apply(&m->match, m->original, (uint8_t *)mapped.pData + m->begin, m->match.avatar->weights);
             }
             ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)t->buffer, 0);
+            if (whole && t->updates == 0)
+                t->filled = 1;
         }
         else
         {
@@ -944,7 +889,13 @@ static void update_buffers(void)
         for (i = 0; i < t->mesh_count; i++)
             memcpy(t->applied[i], t->meshes[i].match.avatar->weights, sizeof(t->applied[i]));
         if (t->updates++ == 0)
-            runtime_log("mouth shapes applied to a vertex buffer with %d mouth mesh(es)", t->mesh_count);
+        {
+            size_t bytes = 0;
+            for (i = 0; i < t->mesh_count; i++)
+                bytes += t->meshes[i].end - t->meshes[i].begin;
+            runtime_log("mouth shapes applied to a %s vertex buffer of %u KB with %d mouth mesh(es); %u KB updated per change",
+                        t->dynamic ? "dynamic" : "default", (unsigned)(t->size / 1024), t->mesh_count, (unsigned)(bytes / 1024));
+        }
     }
     LeaveCriticalSection(&g_lock);
 }
@@ -1083,10 +1034,38 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
     dt = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)frequency.QuadPart) : 0.016f;
     last = now;
 
-    update_bodies();
-    update_mouths(dt);
-    if (g_buffer_count > 0)
-        update_buffers();
+    {
+        static double work_total, work_max, frame_total, frame_max;
+        static int timed, reports;
+        LARGE_INTEGER done;
+        double work;
+
+        update_bodies();
+        update_mouths(dt);
+        if (g_buffer_count > 0)
+            update_buffers();
+
+        /* The first minutes: frame time and this DLL's share of it, every 10 seconds. */
+        QueryPerformanceCounter(&done);
+        work = (double)(done.QuadPart - now.QuadPart) * 1000.0 / (double)frequency.QuadPart;
+        if (reports < 12)
+        {
+            work_total += work;
+            if (work > work_max)
+                work_max = work;
+            frame_total += dt * 1000.0;
+            if (dt * 1000.0 > frame_max)
+                frame_max = dt * 1000.0;
+            if (++timed == 600)
+            {
+                runtime_log("last 600 frames: %.1f ms per frame on average (slowest %.1f ms); VRoidDiva.dll used %.3f ms per frame (most %.3f ms)",
+                            frame_total / timed, frame_max, work_total / timed, work_max);
+                reports++;
+                timed = 0;
+                work_total = work_max = frame_total = frame_max = 0;
+            }
+        }
+    }
 }
 
 __declspec(dllexport) void Init(void)

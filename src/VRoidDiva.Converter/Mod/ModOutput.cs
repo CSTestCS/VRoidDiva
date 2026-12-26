@@ -57,6 +57,9 @@ public sealed class AvatarManifest
     public List<string> TestObjectNames { get; set; } = new();
     public List<int> HiddenRpks { get; set; } = new();
 
+    /// <summary>The module select image made from avatars/&lt;model&gt;.png (null: none).</summary>
+    public ModuleImageInfo ModuleImage { get; set; }
+
     // Where the stock game keeps each database.
     public string ObjDbPath { get; set; }
     public string TexDbPath { get; set; }
@@ -75,7 +78,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 13; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers
+    public const int ManifestVersion = 14; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -301,6 +304,8 @@ public static class ModOutput
             yield return m.ChritmPath;
             yield return m.ModuleTablePath;
             yield return $"{m.StrArrayDirectory}/mod_str_array.toml";
+            if (m.ModuleImage != null)
+                yield return m.ModuleImage.SprDbPath;
         }
     }
 
@@ -313,6 +318,12 @@ public static class ModOutput
         var written = new List<string>();
         if (manifests.Count == 0)
             return written;
+
+        foreach (var group in manifests.Where(x => x.ModuleImage != null).GroupBy(x => x.ModuleImage.SprDbPath))
+        {
+            ModuleImage.WriteDatabase(Path.Combine(modDirectory, group.Key), group.Select(x => x.ModuleImage));
+            written.Add(group.Key);
+        }
 
         foreach (var group in manifests.GroupBy(x => x.ObjDbPath))
         {
@@ -511,7 +522,7 @@ public static class ModOutput
         return path;
     }
 
-    private static void WriteFarc(string path, params (string Name, MemoryStream Data)[] entries)
+    internal static void WriteFarc(string path, params (string Name, MemoryStream Data)[] entries)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var farc = new FarcArchive { IsCompressed = true, Alignment = 16 };

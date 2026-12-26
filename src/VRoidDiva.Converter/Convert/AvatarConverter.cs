@@ -668,7 +668,8 @@ public sealed class AvatarConverter
 
         mLog($"Physics: {mOsageBlocks.Count} osage chains from {mModel.SpringChains.Count} spring bone chains " +
              $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Other]} other); " +
-             $"{BodyCapsules().Count} body collision capsules from the mesh");
+             $"{BodyCapsules().Count} body collision capsules from the mesh; {mCollisionCount} collision shapes in all " +
+             $"({mOsageBlocks.Sum(x => x.Nodes.Count)} physics nodes)");
         foreach (var capsule in BodyCapsules())
             mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"  {capsule.Owner}: radius {capsule.Radius:0.000} m (mesh {capsule.MeshRadius:0.000} m)"));
@@ -836,6 +837,9 @@ public sealed class AvatarConverter
         return mBodyCapsules;
     }
 
+    private const int MaxCollisionsPerChain = 8;
+    private int mCollisionCount;
+
     private OsageCollisionParameter CapsuleCollision(BodyCapsule capsule)
     {
         var owner = mExByName[capsule.Owner];
@@ -911,7 +915,9 @@ public sealed class AvatarConverter
 
         // Collisions: the avatar's own colliders, closest to the chain first (max 12).
         var chainCenter = joints.Select(x => DivaPosition(x.Node)).Aggregate(Vector3.Zero, (a, b) => a + b) / joints.Count;
-        var collisions = new List<(float Distance, OsageCollisionParameter Collision)>();
+        var collisions = new List<(float Distance, OsageCollisionParameter Collision, bool Reachable)>();
+        var chainRoot = DivaPosition(joints[0].Node);
+        float chainReach = block.Nodes.Sum(x => x.Length) + 0.03f * mResult.Scale;
 
         foreach (var collider in chain.Colliders.Distinct())
         {
@@ -932,15 +938,29 @@ public sealed class AvatarConverter
             collision.Bone0.Position = Vector3.Transform(head - owner.Position, Quaternion.Inverse(owner.Rotation));
             collision.Bone1.Name = owner.Name;
             collision.Bone1.Position = Vector3.Transform(tail - owner.Position, Quaternion.Inverse(owner.Rotation));
-            collisions.Add((Vector3.Distance(head, chainCenter), collision));
+            var span = tail - head;
+            float along = span.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(chainRoot - head, span) / span.LengthSquared(), 0, 1) : 0;
+            bool reachable = Vector3.Distance(chainRoot, head + along * span) <= chainReach + collision.Radius;
+            collisions.Add((Vector3.Distance(head, chainCenter), collision, reachable));
         }
 
-        // Skirts collide with the capsules fitted to the hips and legs first, then the avatar's own colliders.
+        // Only shapes the chain can reach (every node is tested against every shape each frame):
+        // skirts first get the capsules fitted to the hips and legs, then the avatar's own colliders.
+        var root = DivaPosition(joints[0].Node);
+        float reach = block.Nodes.Sum(x => x.Length) + 0.03f * mResult.Scale;
+        bool Reachable(Vector3 a, Vector3 b, float radius)
+        {
+            var ab = b - a;
+            float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(root - a, ab) / ab.LengthSquared(), 0, 1) : 0;
+            return Vector3.Distance(root, a + t * ab) <= reach + radius;
+        }
+
         var ordered = new List<OsageCollisionParameter>();
         if (kind == ChainType.Skirt)
-            ordered.AddRange(BodyCapsules().Select(CapsuleCollision));
-        ordered.AddRange(collisions.OrderBy(x => x.Distance).Select(x => x.Collision));
-        parameter.Collisions.AddRange(ordered.Take(12));
+            ordered.AddRange(BodyCapsules().Where(c => Reachable(c.A, c.B, c.Radius)).Select(CapsuleCollision));
+        ordered.AddRange(collisions.Where(x => x.Reachable).OrderBy(x => x.Distance).Select(x => x.Collision));
+        parameter.Collisions.AddRange(ordered.Take(MaxCollisionsPerChain));
+        mCollisionCount += parameter.Collisions.Count;
         return parameter;
     }
 

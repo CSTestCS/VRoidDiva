@@ -36,6 +36,15 @@ MyAvatar.vrm, containing any of these lines:
 Changes take effect at the next game start.
 
 
+Module image
+------------
+Put a PNG with the same name as the model next to it (MyAvatar.png next to
+MyAvatar.vrm): it becomes the module's picture on the module select screen.
+Any size works; it is scaled to fit without cropping (transparent margins fill
+the rest). VRoidDiva.log shows the exact size the game uses on a line starting
+with "Module images:".
+
+
 Material settings (per texture)
 -------------------------------
 The first conversion also writes MyAvatar.materials.txt next to MyAvatar.vrm, with

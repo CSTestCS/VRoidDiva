@@ -39,6 +39,47 @@ public sealed class IdAllocator
 
     public int OtherModTables { get; private set; }
 
+    private readonly HashSet<int> mSpriteSets = new();
+    private readonly HashSet<int> mSprites = new(); // sprite and sprite texture entries share one ID space
+    private int mStockSpriteSetMax, mStockSpriteMax;
+
+    /// <summary>Adds a sprite database (spr_db.bin); small IDs like the object databases.</summary>
+    public void AddSpriteDatabase(SpriteDatabase database, bool stock)
+    {
+        foreach (var set in database.SpriteSets)
+        {
+            if (set.Id <= int.MaxValue)
+            {
+                mSpriteSets.Add((int)set.Id);
+                if (stock && set.Id < 0x00FFFFFF)
+                    mStockSpriteSetMax = Math.Max(mStockSpriteSetMax, (int)set.Id);
+            }
+
+            foreach (uint id in set.Sprites.Select(x => x.Id).Concat(set.Textures.Select(x => x.Id)))
+            {
+                if (id > int.MaxValue)
+                    continue;
+                mSprites.Add((int)id);
+                if (stock && id < 0x00FFFFFF)
+                    mStockSpriteMax = Math.Max(mStockSpriteMax, (int)id);
+            }
+        }
+    }
+
+    public bool AreSpriteIdsFree(ModuleImageInfo image) =>
+        image != null && !mSpriteSets.Contains((int)image.SetId) && !mSprites.Contains((int)image.SpriteId) &&
+        !mSprites.Contains((int)image.TextureId);
+
+    public int TakeSpriteSet() => TakeAbove(mSpriteSets, mStockSpriteSetMax, "sprite set");
+    public int TakeSprite() => TakeAbove(mSprites, mStockSpriteMax, "sprite");
+
+    private static int TakeAbove(HashSet<int> used, int stockMax, string what)
+    {
+        int id = Take(used, stockMax + 1, int.MaxValue - 1) ?? throw new InvalidOperationException($"No free {what} ID is left.");
+        used.Add(id);
+        return id;
+    }
+
     /// <summary>Adds an object database (obj_db.bin); stock = true raises the floor new IDs start from.</summary>
     public void AddObjectDatabase(ObjectDatabase database, bool stock)
     {
@@ -77,6 +118,8 @@ public sealed class IdAllocator
                 AddObjectDatabase(BinaryFile.Load<ObjectDatabase>(new MemoryStream(bytes)), stock);
             else if (name.EndsWith("tex_db.bin", StringComparison.OrdinalIgnoreCase))
                 AddTextureDatabase(BinaryFile.Load<TextureDatabase>(new MemoryStream(bytes)), stock);
+            else if (name.EndsWith("spr_db.bin", StringComparison.OrdinalIgnoreCase))
+                AddSpriteDatabase(BinaryFile.Load<SpriteDatabase>(new MemoryStream(bytes)), stock);
         }
         catch (Exception e)
         {
@@ -145,6 +188,8 @@ public sealed class IdAllocator
             ids.AddDatabaseFile(name, bytes, true, log);
         foreach (var (name, bytes) in game.ArchiveFiles("tex_db.bin"))
             ids.AddDatabaseFile(name, bytes, true, log);
+        foreach (var (name, bytes) in game.ArchiveFiles("spr_db.bin"))
+            ids.AddDatabaseFile(name, bytes, true, log);
 
         string modsDirectory = Path.GetDirectoryName(Path.GetFullPath(modDirectory).TrimEnd(Path.DirectorySeparatorChar, '/'));
         if (modsDirectory != null && Directory.Exists(modsDirectory))
@@ -155,7 +200,7 @@ public sealed class IdAllocator
                     .Equals(Path.GetFullPath(modDirectory).TrimEnd(Path.DirectorySeparatorChar, '/'), StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                foreach (string pattern in new[] { "*obj_db.bin", "*tex_db.bin" })
+                foreach (string pattern in new[] { "*obj_db.bin", "*tex_db.bin", "*spr_db.bin" })
                 {
                     IEnumerable<string> files;
                     try
@@ -213,6 +258,7 @@ public sealed class IdAllocator
                     $"{ids.mObjectSets.Count} object sets (highest stock {ids.mStockObjectSetMax}), " +
                     $"{ids.mObjects.Count} objects (highest stock {ids.mStockObjectMax}), " +
                     $"{ids.mTextures.Count} textures (highest stock {ids.mStockTextureMax}), " +
+                    $"{ids.mSpriteSets.Count} sprite sets (highest stock {ids.mStockSpriteSetMax}), " +
                     $"{ids.OtherModTables} tables from other mods");
         return ids;
     }
@@ -230,6 +276,12 @@ public sealed class IdAllocator
         foreach (var cover in manifest.CoverItems.Where(x => x.Number > 0))
             Set(mItems, prefix).Add(cover.Number);
         Set(mCostumes, prefix).Add(manifest.CostumeId);
+        if (manifest.ModuleImage != null)
+        {
+            mSpriteSets.Add((int)manifest.ModuleImage.SetId);
+            mSprites.Add((int)manifest.ModuleImage.SpriteId);
+            mSprites.Add((int)manifest.ModuleImage.TextureId);
+        }
     }
 
     public bool IsModuleFree(int id) => id > 0 && id <= MaxModuleId && !mModules.Contains(id);
