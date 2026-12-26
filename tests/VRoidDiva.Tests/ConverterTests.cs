@@ -90,7 +90,9 @@ public class ConverterTests
 
         // The torso, neck and head keep the avatar's own rest shape; the limbs turn to the stock rest pose.
         string[] limbs = { "Arm", "Hand", "Leg", "Foot", "Toes", "Thumb", "Index", "Middle", "Ring", "Little" };
-        foreach (var bone in result.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_") && !limbs.Any(l => x.Name.Contains(l))))
+        // (Physics bones, vrd_s.., rest in their draped shape; tested separately.)
+        foreach (var bone in result.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_") && !x.Name.StartsWith("vrd_s") &&
+                                                             !limbs.Any(l => x.Name.Contains(l))))
             EulerTests.AssertMatrix(Matrix4x4.Identity, simulator.SkinMatrix(bone), 2e-3f, bone.Name);
 
         Assert.True(result.MappedBones > 20, $"only {result.MappedBones} bones mapped");
@@ -275,6 +277,54 @@ public class ConverterTests
         Assert.Equal(before.Force * 0.5f, after.Force, 5);
         Assert.True(after.Stiffness > before.Stiffness || after.Stiffness == 0.9f);
         Assert.True(after.Collisions[0].Radius < before.Collisions[0].Radius);
+    }
+
+    [Fact]
+    public void SkirtRestShapeIsDrapedOutsideEvenLargeBodyCollisions()
+    {
+        const string sample = "VRM1_Constraint_Twist_Sample.vrm";
+        if (!Samples.All().Any(x => (string)x[0] == sample))
+            return;
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        var game = SyntheticGame.Create();
+        ConvertResult Run(PhysicsSettings physics) =>
+            new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Physics = physics }).Convert();
+
+        var normal = Run(new PhysicsSettings());
+        var big = Run(new PhysicsSettings { CollisionSize = 1.8f });
+
+        // The capsules really are bigger (no longer shrunk to fit inside the skirt's joints)...
+        Assert.True(big.BodyCapsules.Sum(x => x.Radius) > normal.BodyCapsules.Sum(x => x.Radius) * 1.4f);
+        // ...but never contain a skirt's fixed root.
+        foreach (var chain in big.SkirtRest)
+        foreach (var (a, b, radius) in big.BodyCapsules)
+        {
+            var ab = b - a;
+            float t = Math.Clamp(Vector3.Dot(chain[0] - a, ab) / ab.LengthSquared(), 0, 1);
+            Assert.True(Vector3.Distance(chain[0], a + t * ab) >= radius, "skirt root inside a capsule");
+        }
+        // ...so the skirt had to be turned outward, and no rest point is inside a capsule.
+        Assert.True(big.DrapedSegments > 0);
+        Assert.NotEmpty(big.SkirtRest);
+        foreach (var chain in big.SkirtRest)
+        foreach (var point in chain.Skip(1))
+        foreach (var (a, b, radius) in big.BodyCapsules)
+        {
+            var ab = b - a;
+            float t = Math.Clamp(Vector3.Dot(point - a, ab) / ab.LengthSquared(), 0, 1);
+            Assert.True(Vector3.Distance(point, a + t * ab) >= radius,
+                $"skirt rest point {chain.IndexOf(point)} of {chain.Count} at {point} is {radius - Vector3.Distance(point, a + t * ab):0.000} inside a capsule of radius {radius:0.000}; root {chain[0]}");
+        }
+
+        // The mesh stays bound where it was modelled: only the physics rest shape changes.
+        var bind = normal.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_s")).ToDictionary(x => x.Name, x => x.InverseBindPoseMatrix);
+        foreach (var bone in big.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_s")))
+            EulerTests.AssertMatrix(bind[bone.Name], bone.InverseBindPoseMatrix, 1e-4f, bone.Name);
+
+        // A flare turns the whole skirt further out.
+        var flared = Run(new PhysicsSettings { SkirtFlare = 20 });
+        float Spread(ConvertResult r) => r.SkirtRest.Average(c => new Vector2(c[^1].X - c[0].X, c[^1].Z - c[0].Z).Length());
+        Assert.True(Spread(flared) > Spread(normal) + 0.01f);
     }
 
     [Theory]

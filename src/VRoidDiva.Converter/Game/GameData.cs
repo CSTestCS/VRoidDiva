@@ -508,6 +508,26 @@ public sealed class GameData : IDisposable
 
         log?.Invoke($"Reference skeleton: {Bones.Count(x => !x.Value.IsEx)} bones, {ExBlocks.Count} EX nodes " +
                     $"from {ReferenceObjects.Count} objects");
+
+        // The eye bones live in the face (head item), which the costume does not include. Only
+        // those are taken from it, so the avatar's eyes can follow the game's eye motion.
+        if (HeadItem != null)
+        {
+            for (int s = 0; s < ItemTable.GetInt($"{HeadItem}.objset.length"); s++)
+            {
+                string name = ItemTable.Get($"{HeadItem}.objset.{s}");
+                var bytes = string.IsNullOrEmpty(name) || objsetNames.Contains(name, StringComparer.OrdinalIgnoreCase)
+                    ? null
+                    : ReadFile($"rom/objset/{name.ToLowerInvariant()}.farc");
+                if (bytes == null)
+                    continue;
+                using var farc = OpenFarc(bytes);
+                foreach (string entry in farc.FileNames.Where(x => x.EndsWith("_obj.bin", StringComparison.OrdinalIgnoreCase)))
+                    AddEyeBones(BinaryFile.Load<ObjectSet>(new MemoryStream(ReadEntry(farc, entry))));
+            }
+        }
+
+        log?.Invoke($"Eye bones: {(EyeBones.Count > 0 ? string.Join(", ", EyeBones) : "none found in the face")}");
         foreach (var obj in StockObjects)
         {
             var mesh = obj.Meshes.FirstOrDefault();
@@ -539,6 +559,30 @@ public sealed class GameData : IDisposable
             {
                 log?.Invoke($"  ext_skp_{obj.ToLowerInvariant()}.txt could not be read: {e.Message}");
             }
+        }
+    }
+
+    /// <summary>Eye bones taken from the face object (for the avatar's eye motion).</summary>
+    public List<string> EyeBones { get; } = new();
+
+    /// <summary>Adds only the eye bones of an object set's skins (the face).</summary>
+    public void AddEyeBones(ObjectSet objectSet)
+    {
+        foreach (var bone in objectSet.Objects.Where(x => x.Skin != null).SelectMany(x => x.Skin.Bones))
+        {
+            if (!bone.Name.StartsWith("kl_eye_", StringComparison.OrdinalIgnoreCase) || Bones.ContainsKey(bone.Name) ||
+                !Matrix4x4.Invert(bone.InverseBindPoseMatrix, out var bindPose))
+                continue;
+            Bones[bone.Name] = new ReferenceBone
+            {
+                Name = bone.Name,
+                Id = bone.Id,
+                IsEx = bone.IsEx,
+                InverseBindPose = bone.InverseBindPoseMatrix,
+                BindPose = bindPose,
+                ParentName = bone.Parent?.Name
+            };
+            EyeBones.Add(bone.Name);
         }
     }
 

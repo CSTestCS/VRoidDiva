@@ -39,6 +39,7 @@ hair_stiffness = 1
 other_weight = 1         # other swinging parts: bust, ribbons, hoods...
 other_stiffness = 1
 collision_size = 1       # size of the hip and leg collisions skirts slide over
+skirt_flare = 0          # degrees the skirt's resting shape is turned outward (e.g. 15)
 ```
 
 ### Module image

@@ -31,7 +31,10 @@ MyAvatar.vrm, containing any of these lines:
     other_weight = 1          other swinging parts: bust, ribbons, hoods...
     other_stiffness = 1
     collision_size = 1        size of the hip and leg collisions skirts slide over
-                              (raise it if the skirt passes through the body)
+                              (raise it if the skirt passes through the body; the
+                              skirt's resting shape is draped over them either way)
+    skirt_flare = 0           degrees the skirt's resting shape is turned outward,
+                              e.g. 15 for a fuller skirt
 
 Changes take effect at the next game start. Only the value after "=" counts: the
 descriptions next to it may be copied along, they are ignored. VRoidDiva.log lists

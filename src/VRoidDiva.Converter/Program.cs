@@ -84,6 +84,12 @@ public sealed class AvatarSettings
                     else
                         settings.Warnings.Add($"lip_sync = {value}: not a number or off, ignored");
                     break;
+                case "skirt_flare":
+                    if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float flare))
+                        settings.Physics.SkirtFlare = Math.Clamp(flare, 0, 60);
+                    else
+                        settings.Warnings.Add($"skirt_flare = {value}: not a number of degrees, ignored");
+                    break;
                 case "hair_weight":
                 case "hair_stiffness":
                 case "skirt_weight":

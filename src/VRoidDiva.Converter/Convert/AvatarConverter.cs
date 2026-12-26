@@ -46,13 +46,14 @@ public sealed class PhysicsSettings
     public float SkirtWeight = 1, SkirtStiffness = 1;
     public float OtherWeight = 1, OtherStiffness = 1;
     public float CollisionSize = 1;
+    public float SkirtFlare; // extra outward angle of the skirt's rest shape, degrees
 
     public override string ToString() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{CollisionSize}");
+        $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{CollisionSize},{SkirtFlare}");
 
     public string Describe() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"skirt weight {SkirtWeight:0.##} stiffness {SkirtStiffness:0.##}, hair weight {HairWeight:0.##} stiffness {HairStiffness:0.##}, " +
-        $"other weight {OtherWeight:0.##} stiffness {OtherStiffness:0.##}, collision size {CollisionSize:0.##}");
+        $"other weight {OtherWeight:0.##} stiffness {OtherStiffness:0.##}, collision size {CollisionSize:0.##}, skirt flare {SkirtFlare:0.#} degrees");
 }
 
 public sealed class ConvertResult
@@ -79,6 +80,11 @@ public sealed class ConvertResult
     public float MouthRestWidth;
 
     public List<string> Notes = new();
+
+    /// <summary>Skirt physics rest shapes (joint positions, DIVA world) and the body capsules they drape over.</summary>
+    public List<List<Vector3>> SkirtRest = new();
+    public List<(Vector3 A, Vector3 B, float Radius)> BodyCapsules = new();
+    public int DrapedSegments;
 }
 
 /// <summary>
@@ -364,11 +370,18 @@ public sealed class AvatarConverter
         }
 
         mLog($"Retargeted {mExBones.Count} humanoid bones ({mExBones.Count(x => x.Block is ConstraintBlock)} follow stock bones)");
-        foreach (string limb in new[] { "leftUpperArm", "leftLowerArm", "leftHand", "leftUpperLeg", "leftLowerLeg" })
+        foreach (string side in new[] { "left", "right" })
         {
-            if (mAlignment.TryGetValue(limb, out var q))
+            foreach (string part in new[] { "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", "Toes", "Eye" })
+            {
+                string limb = side + part;
+                if (!mExByName.TryGetValue("vrd_" + limb, out var ex))
+                    continue;
+                string source = ex.Block is ConstraintBlock c ? c.SourceNodeName : "(follows its parent)";
+                float angle = mAlignment.TryGetValue(limb, out var q) ? 2 * MathF.Acos(Math.Clamp(MathF.Abs(q.W), 0, 1)) * 180 / MathF.PI : 0;
                 mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                    $"  {limb}: turned {2 * MathF.Acos(Math.Clamp(MathF.Abs(q.W), 0, 1)) * 180 / MathF.PI:0.0} degrees to the stock rest direction"));
+                    $"  {limb} follows {source}, turned {angle:0.0} degrees to the stock rest direction"));
+            }
         }
     }
 
@@ -580,9 +593,9 @@ public sealed class AvatarConverter
     private void BuildOsage()
     {
         var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0 };
-        mSkirtJoints = mModel.SpringChains
-            .Where(c => c.Joints.Count > 1 && ChainKind(c, c.Joints, NearestEx(mModel.Nodes[c.Joints[0].Node].Parent)) == ChainType.Skirt)
-            .SelectMany(c => c.Joints.Skip(1).Select(j => DivaPosition(j.Node))).ToList();
+        mSkirtRoots = mModel.SpringChains
+            .Where(c => c.Joints.Count > 0 && ChainKind(c, c.Joints, NearestEx(mModel.Nodes[c.Joints[0].Node].Parent)) == ChainType.Skirt)
+            .Select(c => DivaPosition(c.Joints[0].Node)).ToList();
         int chainIndex = 0;
         var used = new HashSet<int>(mExByNode.Keys);
 
@@ -635,19 +648,36 @@ public sealed class AvatarConverter
                 Scale = Vector3.One
             };
 
-            var frames = new List<Quaternion>();
-            var frame = parent.Rotation;
+            var kind = ChainKind(chain, filtered, parent);
+
+            // Segment directions and lengths as modelled (the mesh is bound to these)...
+            var directions = new List<Vector3>();
+            var lengths = new List<float>();
             for (int i = 0; i < filtered.Count; i++)
             {
-                var direction = i + 1 < filtered.Count ? positions[i + 1] - positions[i] : tailDirection;
-                frame = AlignX(frame, direction);
-                frames.Add(frame);
+                directions.Add(i + 1 < filtered.Count ? positions[i + 1] - positions[i] : tailDirection);
+                lengths.Add(i + 1 < filtered.Count ? Vector3.Distance(positions[i], positions[i + 1]) : tailLength);
+            }
 
-                float length = i + 1 < filtered.Count ? Vector3.Distance(positions[i], positions[i + 1]) : tailLength;
-                var rotation = i == 0 ? Vector3.Zero : (Quaternion.Inverse(frames[i - 1]) * frame).ToEulerAngles();
+            // ...and the rest shape the physics springs back to: skirts are draped over the hips and
+            // legs, so they never start inside a collision shape (the game ignores those).
+            var restDirections = kind == ChainType.Skirt ? DrapeSkirt(chain, filtered, positions[0], directions, lengths) : directions;
+
+            var frames = new List<Quaternion>();     // bind frames (skinning)
+            var restFrames = new List<Quaternion>(); // physics rest frames
+            var frame = parent.Rotation;
+            var restFrame = parent.Rotation;
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                frame = AlignX(frame, directions[i]);
+                frames.Add(frame);
+                restFrame = AlignX(restFrame, restDirections[i]);
+                restFrames.Add(restFrame);
+
+                var rotation = i == 0 ? Vector3.Zero : (Quaternion.Inverse(restFrames[i - 1]) * restFrame).ToEulerAngles();
 
                 string nodeName = $"{id}_{i:000}_wj";
-                block.Nodes.Add(new OsageNode { Name = nodeName, Length = length, Rotation = rotation });
+                block.Nodes.Add(new OsageNode { Name = nodeName, Length = lengths[i], Rotation = rotation });
 
                 var ex = AddEx(new ExBone
                 {
@@ -661,9 +691,8 @@ public sealed class AvatarConverter
             }
 
             block.Position = Vector3.Transform(positions[0] - parent.Position, Quaternion.Inverse(parent.Rotation));
-            block.Rotation = (Quaternion.Inverse(parent.Rotation) * frames[0]).ToEulerAngles();
+            block.Rotation = (Quaternion.Inverse(parent.Rotation) * restFrames[0]).ToEulerAngles();
 
-            var kind = ChainKind(chain, filtered, parent);
             kinds[kind]++;
             mOsageBlocks.Add(block);
             mOsageParameters.Add(CreateOsageParameter(block, filtered, chain, kind));
@@ -674,6 +703,9 @@ public sealed class AvatarConverter
              $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Other]} other); " +
              $"{BodyCapsules().Count} body collision capsules from the mesh; {mCollisionCount} collision shapes in all " +
              $"({mOsageBlocks.Sum(x => x.Nodes.Count)} physics nodes)");
+        if (kinds[ChainType.Skirt] > 0)
+            mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"  skirt draped over the body: {mDrapedSegments} of {mSkirtSegments} segments turned outward (up to {mDrapeMaxAngle:0} degrees)"));
         foreach (var capsule in BodyCapsules())
             mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"  {capsule.Owner}: radius {capsule.Radius:0.000} m (mesh {capsule.MeshRadius:0.000} m)"));
@@ -733,14 +765,117 @@ public sealed class AvatarConverter
         public float Radius, MeshRadius;
     }
 
-    private List<Vector3> mSkirtJoints = new();
+    private List<Vector3> mSkirtRoots = new();
+    private int mDrapedSegments, mSkirtSegments;
+    private float mDrapeMaxAngle;
+
+    /// <summary>Collision shapes in DIVA world space at bind pose: the body capsules and the chain's VRM colliders.</summary>
+    private List<(Vector3 A, Vector3 B, float Radius)> SolidShapes(SpringChain chain)
+    {
+        var shapes = BodyCapsules().Select(c => (c.A, c.B, c.Radius)).ToList();
+        foreach (var collider in chain.Colliders.Distinct())
+        {
+            if (collider.Node < 0 || collider.Node >= mModel.Nodes.Count || collider.Radius <= 0)
+                continue;
+            var world = mModel.Nodes[collider.Node].World;
+            var head = ToDiva(Vector3.Transform(collider.Offset, world));
+            var tail = collider.IsCapsule ? ToDiva(Vector3.Transform(collider.Tail, world)) : head;
+            shapes.Add((head, tail, collider.Radius * mResult.Scale));
+        }
+
+        return shapes;
+    }
+
+    private static float SegmentDistance(Vector3 point, Vector3 a, Vector3 b)
+    {
+        var ab = b - a;
+        float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(point - a, ab) / ab.LengthSquared(), 0, 1) : 0;
+        return Vector3.Distance(point, a + t * ab);
+    }
+
+    /// <summary>
+    /// The skirt's physics rest shape: walking down the chain, every segment that would pass through
+    /// the hips, the legs or one of the VRM's colliders is turned outward (away from the body's
+    /// centre line) just far enough to clear it, plus the optional skirt_flare. Later segments keep
+    /// their modelled direction, so the skirt hangs from where it clears the body.
+    /// </summary>
+    private List<Vector3> DrapeSkirt(SpringChain chain, List<SpringJoint> joints, Vector3 root, List<Vector3> directions, List<float> lengths)
+    {
+        var shapes = SolidShapes(chain);
+        int hips = mModel.Human("hips");
+        var axis = hips >= 0 ? DivaPosition(hips) : root;
+        float flare = mOptions.Physics.SkirtFlare * MathF.PI / 180;
+        var result = new List<Vector3>();
+        var start = root;
+        var rest = new List<Vector3> { root };
+
+        for (int i = 0; i < directions.Count; i++)
+        {
+            var direction = directions[i].LengthSquared() > 1e-12f ? Vector3.Normalize(directions[i]) : -Vector3.UnitY;
+            float margin = Math.Max(0.005f, joints[Math.Min(i + 1, joints.Count - 1)].HitRadius * mResult.Scale) + 0.01f * mResult.Scale;
+
+            var outward = start - axis;
+            outward.Y = 0;
+            if (outward.LengthSquared() < 1e-8f)
+                outward = new Vector3(direction.X, 0, direction.Z);
+            outward = outward.LengthSquared() > 1e-8f ? Vector3.Normalize(outward) : Vector3.UnitZ;
+
+            var turnAxis = Vector3.Cross(direction, outward);
+            bool canTurn = turnAxis.LengthSquared() > 1e-8f;
+            if (canTurn)
+                turnAxis = Vector3.Normalize(turnAxis);
+
+            Vector3 Turned(float angle) => canTurn ? Vector3.Normalize(Vector3.Transform(direction, Quaternion.CreateFromAxisAngle(turnAxis, angle))) : direction;
+            bool Clear(Vector3 d)
+            {
+                foreach (float t in new[] { 0.5f, 1.0f })
+                {
+                    var point = start + d * lengths[i] * t;
+                    foreach (var (a, b, radius) in shapes)
+                    {
+                        if (SegmentDistance(point, a, b) < radius + margin)
+                            return false;
+                    }
+                }
+                return true;
+            }
+
+            float chosen = 0;
+            if (!Clear(Turned(0)))
+            {
+                chosen = 85 * MathF.PI / 180;
+                for (float angle = 2.5f; angle <= 85; angle += 2.5f)
+                {
+                    if (Clear(Turned(angle * MathF.PI / 180)))
+                    {
+                        chosen = angle * MathF.PI / 180;
+                        break;
+                    }
+                }
+                mDrapedSegments++;
+            }
+
+            if (i == 0)
+                chosen += flare;
+            mDrapeMaxAngle = MathF.Max(mDrapeMaxAngle, chosen * 180 / MathF.PI);
+            mSkirtSegments++;
+
+            var restDirection = Turned(chosen);
+            result.Add(restDirection * directions[i].Length());
+            start += restDirection * lengths[i];
+            rest.Add(start);
+        }
+
+        mResult.SkirtRest.Add(rest);
+        mResult.DrapedSegments = mDrapedSegments;
+        return result;
+    }
     private List<BodyCapsule> mBodyCapsules;
 
     /// <summary>
     /// Collision capsules fitted to the avatar's hips and legs from its own mesh: each covers 90% of
     /// the vertices that mostly follow that bone, so skirts slide over the hips and thighs instead
-    /// of passing through them. A capsule never reaches a skirt joint at rest (it would push the
-    /// skirt out permanently).
+    /// of passing through them. The skirt's rest shape is draped over them (see DrapeSkirt).
     /// </summary>
     private List<BodyCapsule> BodyCapsules()
     {
@@ -800,19 +935,34 @@ public sealed class AvatarConverter
             float meshRadius = MathF.Min(distances[(int)(distances.Count * 0.9f)], 1.3f * distances[distances.Count / 2]);
             float radius = meshRadius * mOptions.Physics.CollisionSize;
 
-            // Leave the skirt's rest shape alone.
-            foreach (var joint in mSkirtJoints)
+            // A skirt's root is fixed: it must never be inside a capsule (the game then ignores the
+            // collision). The hips capsule slides down (it still covers the seat), a leg capsule
+            // starts further down the leg; only then is the radius reduced.
+            float margin = 0.02f * mResult.Scale;
+            bool RootsClear(Vector3 pa, Vector3 pb, float r) => mSkirtRoots.All(x => SegmentDistance(x, pa, pb) >= r + margin);
+            if (ownerHuman == "hips")
             {
-                var ab = b - a;
-                float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(joint - a, ab) / ab.LengthSquared(), 0, 1) : 0;
-                float clearance = Vector3.Distance(joint, a + t * ab) - 0.015f * mResult.Scale;
-                radius = MathF.Min(radius, clearance);
+                for (float drop = 0; drop <= radius && !RootsClear(a, b, radius); drop += 0.005f * mResult.Scale)
+                {
+                    a.Y -= 0.005f * mResult.Scale;
+                    b.Y -= 0.005f * mResult.Scale;
+                }
             }
+            else
+            {
+                var full = b - a;
+                for (float t = 0; t <= 0.5f && !RootsClear(a, b, radius); t += 0.02f)
+                    a += full * 0.02f;
+            }
+
+            foreach (var root in mSkirtRoots)
+                radius = MathF.Min(radius, SegmentDistance(root, a, b) - margin);
 
             if (radius > 0.01f * mResult.Scale)
                 mBodyCapsules.Add(new BodyCapsule { Owner = "vrd_" + ownerHuman, A = a, B = b, Radius = radius, MeshRadius = meshRadius });
         }
 
+        mResult.BodyCapsules = null; // filled below
         int hips = Node("hips"), leftLeg = Node("leftUpperLeg"), rightLeg = Node("rightUpperLeg");
         if (hips >= 0 && leftLeg >= 0 && rightLeg >= 0)
         {
@@ -838,6 +988,7 @@ public sealed class AvatarConverter
                 Add(side + "LowerLeg", DivaPosition(lower), DivaPosition(foot), targets[lower], true, 0.8f); // not the shoes
         }
 
+        mResult.BodyCapsules = mBodyCapsules.Select(c => (c.A, c.B, c.Radius)).ToList();
         return mBodyCapsules;
     }
 
@@ -907,7 +1058,7 @@ public sealed class AvatarConverter
         {
             parameter.Nodes.Add(new OsageNodeParameter
             {
-                Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale * (kind == ChainType.Skirt ? physics.CollisionSize : 1)),
+                Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale),
                 Weight = templateNode?.Weight ?? 1.0f,
                 InertialCancel = templateNode?.InertialCancel ?? 0,
                 HingeYMin = templateNode?.HingeYMin ?? -90,
