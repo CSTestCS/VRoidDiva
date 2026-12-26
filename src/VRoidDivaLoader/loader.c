@@ -287,6 +287,9 @@ static int g_buffer_count, g_buffer_capacity;
 static ID3D11DeviceContext *g_context;
 static volatile LONG g_avatar_bound;   /* an avatar mesh buffer is bound to slot 0 */
 static volatile LONG g_avatar_draws;   /* draws with it bound since the last report */
+static volatile LONG g_total_draws;    /* all draw calls since the last report (checks the hooks work) */
+static volatile LONG g_avatar_binds;   /* times an avatar mesh buffer was bound, any slot */
+static volatile LONG g_avatar_slot = -1;
 
 typedef HRESULT(STDMETHODCALLTYPE *create_buffer_fn)(ID3D11Device *, const D3D11_BUFFER_DESC *,
                                                      const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
@@ -504,7 +507,7 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
         float alpha = 0;
         uint32_t flags = 0;
         uintptr_t vec[2];
-        size_t count, i, nan = 0, zero = 0;
+        size_t count, i, nan = 0, zero = 0, identity = 0;
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
 
         if (!read_memory(object + ITEM_EQUIP_OBJECT_INFO, info, sizeof(info)) || info[1] != object_set_id)
@@ -561,6 +564,8 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
                     all_zero = 0;
             }
             zero += all_zero;
+            identity += m[0] == 1 && m[5] == 1 && m[10] == 1 && m[1] == 0 && m[2] == 0 && m[3] == 0 && m[4] == 0 &&
+                        m[6] == 0 && m[7] == 0 && m[8] == 0 && m[9] == 0 && m[11] == 0;
             for (k = 0; k < 3; k++)
             {
                 float t = m[3 + 4 * k];
@@ -574,6 +579,7 @@ static void log_equipment(uintptr_t rob, uint16_t object_set_id)
                 runtime_log("    ex matrix %u: row0(%.3f %.3f %.3f %.3f) row1(%.3f %.3f %.3f %.3f) row2(%.3f %.3f %.3f %.3f)",
                             (unsigned)i, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
         }
+        runtime_log("    %u identity (unmoved) matrices", (unsigned)identity);
         runtime_log("    %u EX matrices: %u invalid, %u zero, translation x %.2f..%.2f y %.2f..%.2f z %.2f..%.2f", (unsigned)count,
                     (unsigned)nan, (unsigned)zero, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     }
@@ -684,8 +690,10 @@ static void update_mouths(float dt)
             static int frames, reports;
             if (++frames >= 300 && reports < 4)
             {
-                runtime_log("avatar meshes drawn %ld times in the last %d frames (%d tracked buffers)",
-                            InterlockedExchange(&g_avatar_draws, 0), frames, g_buffer_count);
+                runtime_log("last %d frames: %ld draw calls in total; avatar mesh buffer bound %ld times (last slot %ld), "
+                            "drawn %ld times (%d tracked buffers)",
+                            frames, InterlockedExchange(&g_total_draws, 0), InterlockedExchange(&g_avatar_binds, 0),
+                            g_avatar_slot, InterlockedExchange(&g_avatar_draws, 0), g_buffer_count);
                 frames = 0;
                 reports++;
             }
@@ -850,12 +858,27 @@ static int is_tracked(ID3D11Buffer *buffer)
     return found;
 }
 
+static uint8_t g_slot_ours[32];
+
 static void STDMETHODCALLTYPE hook_ia_set_vertex_buffers(ID3D11DeviceContext *context, UINT start, UINT count,
                                                          ID3D11Buffer *const *buffers, const UINT *strides,
                                                          const UINT *offsets)
 {
-    if (start == 0 && count > 0 && buffers)
-        g_avatar_bound = is_tracked(buffers[0]);
+    UINT i;
+    LONG any = 0;
+    for (i = 0; i < count && start + i < 32; i++)
+    {
+        int ours = buffers && is_tracked(buffers[i]);
+        g_slot_ours[start + i] = (uint8_t)ours;
+        if (ours)
+        {
+            InterlockedIncrement(&g_avatar_binds);
+            g_avatar_slot = (LONG)(start + i);
+        }
+    }
+    for (i = 0; i < 32; i++)
+        any |= g_slot_ours[i];
+    g_avatar_bound = any;
     g_ia_set_vertex_buffers(context, start, count, buffers, strides, offsets);
 }
 
@@ -939,6 +962,7 @@ static void log_draw_state(ID3D11DeviceContext *context, UINT index_count, INT b
 
 static void STDMETHODCALLTYPE hook_draw_indexed(ID3D11DeviceContext *context, UINT count, UINT start, INT base)
 {
+    InterlockedIncrement(&g_total_draws);
     if (g_avatar_bound)
     {
         InterlockedIncrement(&g_avatar_draws);
@@ -951,6 +975,7 @@ static void STDMETHODCALLTYPE hook_draw_indexed(ID3D11DeviceContext *context, UI
 static void STDMETHODCALLTYPE hook_draw_indexed_instanced(ID3D11DeviceContext *context, UINT count, UINT instances, UINT start,
                                                           INT base, UINT start_instance)
 {
+    InterlockedIncrement(&g_total_draws);
     if (g_avatar_bound)
     {
         InterlockedIncrement(&g_avatar_draws);
@@ -958,6 +983,61 @@ static void STDMETHODCALLTYPE hook_draw_indexed_instanced(ID3D11DeviceContext *c
             log_draw_state(context, count, base);
     }
     g_draw_indexed_instanced(context, count, instances, start, base, start_instance);
+}
+
+typedef void(STDMETHODCALLTYPE *draw_fn)(ID3D11DeviceContext *, UINT, UINT);
+typedef void(STDMETHODCALLTYPE *draw_instanced_fn)(ID3D11DeviceContext *, UINT, UINT, UINT, UINT);
+typedef void(STDMETHODCALLTYPE *copy_resource_fn)(ID3D11DeviceContext *, ID3D11Resource *, ID3D11Resource *);
+typedef void(STDMETHODCALLTYPE *copy_region_fn)(ID3D11DeviceContext *, ID3D11Resource *, UINT, UINT, UINT, UINT,
+                                                ID3D11Resource *, UINT, const D3D11_BOX *);
+typedef HRESULT(STDMETHODCALLTYPE *create_srv_fn)(ID3D11Device *, ID3D11Resource *, const D3D11_SHADER_RESOURCE_VIEW_DESC *,
+                                                  ID3D11ShaderResourceView **);
+static draw_fn g_draw;
+static draw_instanced_fn g_draw_instanced;
+static copy_resource_fn g_copy_resource;
+static copy_region_fn g_copy_region;
+static create_srv_fn g_create_srv;
+
+static void STDMETHODCALLTYPE hook_draw(ID3D11DeviceContext *context, UINT count, UINT start)
+{
+    InterlockedIncrement(&g_total_draws);
+    if (g_avatar_bound)
+        InterlockedIncrement(&g_avatar_draws);
+    g_draw(context, count, start);
+}
+
+static void STDMETHODCALLTYPE hook_draw_instanced(ID3D11DeviceContext *context, UINT count, UINT instances, UINT start,
+                                                  UINT start_instance)
+{
+    InterlockedIncrement(&g_total_draws);
+    if (g_avatar_bound)
+        InterlockedIncrement(&g_avatar_draws);
+    g_draw_instanced(context, count, instances, start, start_instance);
+}
+
+static void STDMETHODCALLTYPE hook_copy_resource(ID3D11DeviceContext *context, ID3D11Resource *dst, ID3D11Resource *src)
+{
+    static LONG logged;
+    if (is_tracked((ID3D11Buffer *)src) && InterlockedCompareExchange(&logged, 1, 0) == 0)
+        runtime_log("avatar mesh buffer copied to another resource (CopyResource)");
+    g_copy_resource(context, dst, src);
+}
+
+static void STDMETHODCALLTYPE hook_copy_region(ID3D11DeviceContext *context, ID3D11Resource *dst, UINT dst_sub, UINT x, UINT y,
+                                               UINT z, ID3D11Resource *src, UINT src_sub, const D3D11_BOX *box)
+{
+    static LONG logged;
+    if (is_tracked((ID3D11Buffer *)src) && InterlockedCompareExchange(&logged, 1, 0) == 0)
+        runtime_log("avatar mesh buffer copied to another resource (CopySubresourceRegion)");
+    g_copy_region(context, dst, dst_sub, x, y, z, src, src_sub, box);
+}
+
+static HRESULT STDMETHODCALLTYPE hook_create_srv(ID3D11Device *device, ID3D11Resource *resource,
+                                                 const D3D11_SHADER_RESOURCE_VIEW_DESC *desc, ID3D11ShaderResourceView **view)
+{
+    if (is_tracked((ID3D11Buffer *)resource))
+        runtime_log("shader resource view created on the avatar mesh buffer");
+    return g_create_srv(device, resource, desc, view);
 }
 
 static void patch_vtable(void **vtable, int index, void *hook, void **original)
@@ -995,6 +1075,11 @@ __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *dev
     patch_vtable(vtable, 12, (void *)hook_draw_indexed, (void **)&g_draw_indexed);
     patch_vtable(vtable, 18, (void *)hook_ia_set_vertex_buffers, (void **)&g_ia_set_vertex_buffers);
     patch_vtable(vtable, 20, (void *)hook_draw_indexed_instanced, (void **)&g_draw_indexed_instanced);
+    patch_vtable(vtable, 13, (void *)hook_draw, (void **)&g_draw);
+    patch_vtable(vtable, 21, (void *)hook_draw_instanced, (void **)&g_draw_instanced);
+    patch_vtable(vtable, 46, (void *)hook_copy_region, (void **)&g_copy_region);
+    patch_vtable(vtable, 47, (void *)hook_copy_resource, (void **)&g_copy_resource);
+    patch_vtable(*(void ***)device, 7, (void *)hook_create_srv, (void **)&g_create_srv);
     runtime_log("lip sync ready for %d avatar(s)", g_avatar_count);
 }
 

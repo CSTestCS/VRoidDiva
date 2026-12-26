@@ -51,6 +51,9 @@ public sealed class AvatarManifest
     /// same slots, each holding only the invisible placeholder object.
     /// </summary>
     public List<CoverItem> CoverItems { get; set; } = new();
+
+    /// <summary>Diagnostic stock-copy object shown by one placeholder item, or null.</summary>
+    public string TestObjectName { get; set; }
     public List<int> HiddenRpks { get; set; } = new();
 
     // Where the stock game keeps each database.
@@ -71,7 +74,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 7; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials
+    public const int ManifestVersion = 8; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -221,6 +224,7 @@ public static class ModOutput
         }
 
         manifest.Objects = objectSet.Objects.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
+        manifest.TestObjectName = result.StockTest?.Name;
         manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
     }
 
@@ -445,6 +449,10 @@ public static class ModOutput
         table.Set($"{prefix}.data.obj.length", o);
     }
 
+    /// <summary>The placeholder item that shows the diagnostic object: the one filling the most slots.</summary>
+    public static CoverItem TestCover(AvatarManifest m) =>
+        m.CoverItems.Where(x => x.Number > 0).OrderByDescending(x => x.Rpks.Count).FirstOrDefault();
+
     /// <summary>A costume item that keeps a stock item's settings but holds only the invisible placeholder.</summary>
     private static void WriteCoverItem(TextTable table, int index, AvatarManifest m, CoverItem cover)
     {
@@ -467,7 +475,7 @@ public static class ModOutput
         for (int o = 0; o < cover.Rpks.Count; o++)
         {
             table.Set($"{prefix}.data.obj.{o}.rpk", cover.Rpks[o]);
-            table.Set($"{prefix}.data.obj.{o}.uid", hide);
+            table.Set($"{prefix}.data.obj.{o}.uid", o == 0 && m.TestObjectName != null && cover == TestCover(m) ? m.TestObjectName : hide);
         }
 
         table.Set($"{prefix}.data.obj.length", cover.Rpks.Count);

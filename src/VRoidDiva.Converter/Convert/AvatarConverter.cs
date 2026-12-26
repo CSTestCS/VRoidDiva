@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text.RegularExpressions;
 using MikuMikuLibrary.Extensions;
 using MikuMikuLibrary.Hashes;
+using MikuMikuLibrary.IO;
 using MikuMikuLibrary.Materials;
 using MikuMikuLibrary.Misc;
 using MikuMikuLibrary.Objects;
@@ -24,6 +25,12 @@ public sealed class ConvertOptions
 
     /// <summary>Multiplies the avatar's mouth blend shapes when the game applies them (0 disables lip sync).</summary>
     public float LipSyncStrength = 1.0f;
+
+    /// <summary>
+    /// Diagnostic: adds an unchanged copy of the stock body object to the object set, shown in a
+    /// placeholder slot, to tell registration problems apart from problems in the converted mesh.
+    /// </summary>
+    public bool StockTestObject;
 }
 
 public sealed class ConvertResult
@@ -31,6 +38,7 @@ public sealed class ConvertResult
     public ObjectSet ObjectSet;
     public DivaObject Body;
     public DivaObject Dummy;
+    public DivaObject StockTest; // diagnostic copy of a stock object, or null
     public OsageSkinParameterSet SkinParameters;
     public float Scale;
     public bool Mirrored;
@@ -150,6 +158,11 @@ public sealed class AvatarConverter
         var dummy = BuildDummy();
         objectSet.Objects.Add(body);
         objectSet.Objects.Add(dummy);
+        if (mOptions.StockTestObject && CopyStockBody() is { } stockTest)
+        {
+            objectSet.Objects.Add(stockTest);
+            mResult.StockTest = stockTest;
+        }
         objectSet.TextureIds.AddRange(objectSet.TextureSet.Textures.Select(x => x.Id));
 
         mResult.ObjectSet = objectSet;
@@ -1092,6 +1105,25 @@ public sealed class AvatarConverter
 
         material.SortMaterialTextures();
         return material;
+    }
+
+    /// <summary>An unchanged copy (via a save/load round trip) of the stock body object, renamed.</summary>
+    private DivaObject CopyStockBody()
+    {
+        var stock = mGame.StockObjects.FirstOrDefault(x => mGame.BodyObjects.Contains(x.Name)) ?? mGame.StockObjects.FirstOrDefault();
+        if (stock == null)
+            return null;
+
+        var holder = new ObjectSet { Format = BinaryFormat.FT };
+        holder.Objects.Add(stock);
+        using var stream = new MemoryStream();
+        holder.Save(stream, true);
+        stream.Position = 0;
+        var copy = BinaryFile.Load<ObjectSet>(stream).Objects.Single();
+        copy.Name = $"{mOptions.ObjectSetName}_VRD_TEST";
+        copy.Id = MurmurHash.Calculate(copy.Name);
+        mLog($"Diagnostic: added an unchanged copy of stock {stock.Name} as {copy.Name}");
+        return copy;
     }
 
     private DivaObject BuildDummy()

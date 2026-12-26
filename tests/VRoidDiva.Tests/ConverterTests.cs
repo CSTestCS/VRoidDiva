@@ -183,6 +183,16 @@ public class ConverterTests
             Assert.All(manifest.CoverItems, x => Assert.True(x.Number > 0));
             Assert.NotEmpty(ModOutput.WriteShared(mod, new[] { manifest }));
 
+            // Diagnostic stock copy: a third object, shown by the placeholder item that fills the most slots.
+            Assert.Equal($"{manifest.ObjectSetName}_VRD_TEST", manifest.TestObjectName);
+            Assert.Equal(3, manifest.Objects.Count);
+            using (var chritm = BinaryFile.Load<FarcArchive>(Path.Combine(mod, "rom/mod_chritm_prop.farc")))
+            using (var itemStream = chritm.Open("mikitm_tbl.txt", EntryStreamMode.MemoryStream))
+            {
+                var items = TextTable.Parse(new BinaryReader(itemStream.Source).ReadBytes((int)itemStream.Source.Length));
+                Assert.Contains(items.Values, x => x.Key.EndsWith(".data.obj.0.uid") && x.Value == manifest.TestObjectName);
+            }
+
             // Reconverting with the same IDs keeps the placeholder item numbers.
             var again = Program.ConvertAvatar(Samples.PathOf(sample), settings, 3, game, mod, null, manifest);
             Assert.Equal(manifest.CoverItems.Select(x => x.Number), again.CoverItems.Select(x => x.Number));
