@@ -335,6 +335,60 @@ public class ConverterTests
     }
 
     [Fact]
+    public void SettingsLinesCopiedFromTheReadmeWithTheirDescriptionsStillWork()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vroiddiva-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // A player's file, pasted from avatars/README.txt with the descriptions left in.
+            File.WriteAllText(Path.Combine(dir, "2B.txt"), string.Join("\n",
+                "",
+                "",
+                "    character = LUKA          which character the module belongs to:",
+                "                              MIKU, RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO",
+                "",
+                "Physics (1 = default, 0.5 = half, 2 = double):",
+                "    skirt_weight = 0.3          how strongly skirts are pulled down",
+                "    skirt_stiffness = 0.3       how strongly skirts spring back to their shape",
+                "    hair_weight = 1",
+                "    hair_stiffness = 1",
+                "    collision_size = 1.4        size of the hip and leg collisions skirts slide over",
+                "                              (raise it if the skirt passes through the body)",
+                "    name = My Avatar          the module name shown in the game",
+                "    lip_sync = 0.8\t# a bit less",
+                "    texture_size = 1024 # saves memory"));
+            var settings = AvatarSettings.Load(Path.Combine(dir, "2B.vrm"), "2B");
+
+            Assert.Equal("LUKA", settings.Character);
+            Assert.Equal(0.3f, settings.Physics.SkirtWeight);
+            Assert.Equal(0.3f, settings.Physics.SkirtStiffness);
+            Assert.Equal(1.4f, settings.Physics.CollisionSize);
+            Assert.Equal("My Avatar", settings.Name);
+            Assert.Equal(0.8f, settings.LipSync);
+            Assert.Equal(1024, settings.MaxTextureSize);
+            // "Physics (1 = default, ...)" is a heading, reported rather than silently dropped.
+            Assert.Contains(settings.Warnings, x => x.Contains("physics (1"));
+
+            File.WriteAllText(Path.Combine(dir, "2B.txt"), "character = LUCA\nskirt_weight = light\n");
+            var bad = AvatarSettings.Load(Path.Combine(dir, "2B.vrm"), "2B");
+            Assert.Equal("MIKU", bad.Character);
+            Assert.Contains(bad.Warnings, x => x.Contains("LUCA"));
+            Assert.Contains(bad.Warnings, x => x.Contains("light"));
+
+            // Material settings copied the same way.
+            File.WriteAllText(Path.Combine(dir, "2B.materials.txt"), "[Body]\n    gloss = 0.3          shiny highlight\n    shader = hair     auto, skin...\n");
+            var look = MaterialSettings.Load(Path.Combine(dir, "2B.materials.txt")).For("Body");
+            Assert.Equal(0.3f, look.Gloss);
+            Assert.Equal("hair", look.Shader);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
     public void MaterialSettingsIgnoreBadValues()
     {
         string path = Path.Combine(Path.GetTempPath(), "vroiddiva-test-" + Guid.NewGuid().ToString("N") + ".txt");

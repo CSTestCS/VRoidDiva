@@ -49,6 +49,10 @@ public sealed class PhysicsSettings
 
     public override string ToString() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{CollisionSize}");
+
+    public string Describe() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"skirt weight {SkirtWeight:0.##} stiffness {SkirtStiffness:0.##}, hair weight {HairWeight:0.##} stiffness {HairStiffness:0.##}, " +
+        $"other weight {OtherWeight:0.##} stiffness {OtherStiffness:0.##}, collision size {CollisionSize:0.##}");
 }
 
 public sealed class ConvertResult

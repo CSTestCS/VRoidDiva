@@ -33,7 +33,9 @@ MyAvatar.vrm, containing any of these lines:
     collision_size = 1        size of the hip and leg collisions skirts slide over
                               (raise it if the skirt passes through the body)
 
-Changes take effect at the next game start.
+Changes take effect at the next game start. Only the value after "=" counts: the
+descriptions next to it may be copied along, they are ignored. VRoidDiva.log lists
+the settings it used and any line it could not understand.
 
 
 Module image

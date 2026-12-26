@@ -97,7 +97,7 @@ public sealed class MaterialSettings
                 continue;
 
             string name = line[..equals].Trim().ToLowerInvariant();
-            string value = line[(equals + 1)..].Trim().Trim('"');
+            string value = VRoidDiva.AvatarSettings.CleanValue(line[(equals + 1)..], true);
             bool number = float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float f);
             switch (name)
             {

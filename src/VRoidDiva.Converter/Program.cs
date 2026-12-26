@@ -17,6 +17,33 @@ public sealed class AvatarSettings
     public float LipSync = 1.0f;
     public MaterialSettings Materials = new();
     public PhysicsSettings Physics = new();
+    public List<string> Warnings = new(); // lines of the settings file that could not be used
+
+    /// <summary>
+    /// The value part of "key = value": without quotes, without a "#" comment and without a
+    /// description after it (copied from the README: separated by a tab or two or more spaces).
+    /// Single-word settings keep only their first word.
+    /// </summary>
+    public static string CleanValue(string raw, bool singleWord)
+    {
+        string value = raw;
+        int hash = value.IndexOf('#');
+        if (hash >= 0)
+            value = value[..hash];
+        value = value.Trim();
+        var gap = System.Text.RegularExpressions.Regex.Match(value, @"\t|\s{2,}");
+        if (gap.Success)
+            value = value[..gap.Index];
+        value = value.Trim().Trim('"').Trim();
+        if (singleWord)
+        {
+            int space = value.IndexOfAny(new[] { ' ', '\t' });
+            if (space > 0)
+                value = value[..space];
+        }
+
+        return value;
+    }
 
     /// <summary>Reads avatars/&lt;model&gt;.txt (optional): "name = ...", "character = RIN", "texture_size = 1024".</summary>
     public static AvatarSettings Load(string vrmPath, string fallbackName)
@@ -35,7 +62,7 @@ public sealed class AvatarSettings
             if (equals <= 0)
                 continue;
             string key = line[..equals].Trim().ToLowerInvariant();
-            string value = line[(equals + 1)..].Trim().Trim('"');
+            string value = CleanValue(line[(equals + 1)..], key != "name");
             switch (key)
             {
                 case "name":
@@ -43,13 +70,19 @@ public sealed class AvatarSettings
                         settings.Name = value;
                     break;
                 case "character":
-                    settings.Character = Game.Character.Find(value).Name;
+                    if (Game.Character.All.Any(x => x.Name.Equals(value, StringComparison.OrdinalIgnoreCase) ||
+                                                    x.Prefix.Equals(value, StringComparison.OrdinalIgnoreCase)))
+                        settings.Character = Game.Character.Find(value).Name;
+                    else
+                        settings.Warnings.Add($"character = {value}: not a character name, using {settings.Character}");
                     break;
                 case "lip_sync":
                     if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float lipSync))
                         settings.LipSync = Math.Clamp(lipSync, 0, 3);
                     else if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
                         settings.LipSync = 0;
+                    else
+                        settings.Warnings.Add($"lip_sync = {value}: not a number or off, ignored");
                     break;
                 case "hair_weight":
                 case "hair_stiffness":
@@ -58,7 +91,9 @@ public sealed class AvatarSettings
                 case "other_weight":
                 case "other_stiffness":
                 case "collision_size":
-                    if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float factor))
+                    if (!float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float factor))
+                        settings.Warnings.Add($"{key} = {value}: not a number, ignored");
+                    else
                     {
                         factor = Math.Clamp(factor, 0, key == "collision_size" ? 3 : 5);
                         var p = settings.Physics;
@@ -74,9 +109,14 @@ public sealed class AvatarSettings
                         }
                     }
                     break;
+                default:
+                    settings.Warnings.Add($"'{key}' is not a setting VRoidDiva knows, ignored");
+                    break;
                 case "texture_size":
                     if (int.TryParse(value, out int size) && size >= 256)
                         settings.MaxTextureSize = Math.Min(4096, size);
+                    else
+                        settings.Warnings.Add($"texture_size = {value}: not a size of 256 or more, ignored");
                     break;
             }
         }
@@ -247,6 +287,10 @@ public static class Program
                 }
 
                 Log($"Converting {Path.GetFileName(vrmPath)} as '{settings.Name}' ({settings.Character})");
+                foreach (string warning in settings.Warnings)
+                    Log($"  settings file: {warning}");
+                Log($"  settings: lip sync {settings.LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}, " +
+                    $"texture size {settings.MaxTextureSize}, physics {settings.Physics.Describe()}");
                 try
                 {
                     var character = Character.Find(settings.Character);
