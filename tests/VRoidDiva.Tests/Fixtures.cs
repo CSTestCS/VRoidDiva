@@ -117,8 +117,8 @@ public static class SyntheticGame
         "module.1.attr=0", "module.1.chara=RIN", "module.1.cos=COS_001", "module.1.id=1", "module.1.name=RIN",
         "module.data_list.length=2"));
 
-    public static GameData Create() =>
-        GameData.FromParts(Character.Find("MIKU"), new[] { CreateReferenceSet() }, ItemTable(), ModuleTable());
+    public static GameData Create(MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter osageTemplate = null) =>
+        GameData.FromParts(Character.Find("MIKU"), new[] { CreateReferenceSet() }, ItemTable(), ModuleTable(), osageTemplate);
 }
 
 /// <summary>

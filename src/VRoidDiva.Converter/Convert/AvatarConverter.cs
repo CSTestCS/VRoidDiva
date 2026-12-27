@@ -1107,26 +1107,31 @@ public sealed class AvatarConverter
         float drag = joints.Average(x => x.DragForce);
         float gravity = joints.Average(x => x.GravityPower);
 
+        // Every value taken from the stock baseline is kept within what normal hanging chains use,
+        // so an unusual stock chain can never make the physics run away.
+        float Safe(float? value, float fallback, float min, float max) =>
+            value is float v && float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
         var parameter = new OsageSkinParameter
         {
             Name = block.ExternalName,
-            Force = template?.Force ?? 0.01f,
-            ForceGain = template?.ForceGain ?? 0.3f,
+            Force = Safe(template?.Force, 0.01f, 0.002f, 0.05f),
+            ForceGain = Safe(template?.ForceGain, 0.3f, 0, 1),
             // VRM drag 0..1 (VRoid default 0.4) scales the stock air resistance.
-            AirResistance = Math.Clamp((template?.AirResistance ?? 0.5f) * (0.5f + 1.25f * drag), 0.05f, 1.0f),
-            RotationY = template?.RotationY ?? 0,
-            RotationZ = template?.RotationZ ?? 0,
+            AirResistance = Math.Clamp(Safe(template?.AirResistance, 0.5f, 0.1f, 1) * (0.5f + 1.25f * drag), 0.05f, 1.0f),
+            RotationY = 0,
+            RotationZ = 0,
             InitRotationY = 0,
             InitRotationZ = 0,
-            Friction = template?.Friction ?? 1.0f,
-            WindAffection = template?.WindAffection ?? 0.5f,
-            CollisionType = template?.CollisionType ?? 0,
-            HingeY = template?.HingeY ?? 90,
-            HingeZ = template?.HingeZ ?? 90,
-            CollisionRadius = template?.CollisionRadius ?? 0,
+            Friction = Safe(template?.Friction, 1.0f, 0.1f, 1),
+            WindAffection = Safe(template?.WindAffection, 0.5f, 0, 1),
+            CollisionType = 0,
+            HingeY = Safe(template?.HingeY, 90, 30, 90),
+            HingeZ = Safe(template?.HingeZ, 90, 30, 90),
+            CollisionRadius = 0,
             // VRM stiffness (VRoid default 1.0, range ~0-4) → DIVA stiffness (0..1).
-            Stiffness = Math.Clamp((template?.Stiffness > 0 ? template.Stiffness : 0.1f) * stiffness, 0, 0.8f),
-            MoveCancel = template?.MoveCancel ?? 0
+            Stiffness = Math.Clamp((template?.Stiffness > 0 ? Safe(template.Stiffness, 0.1f, 0.01f, 0.5f) : 0.1f) * stiffness, 0, 0.8f),
+            MoveCancel = Safe(template?.MoveCancel, 0, 0, 0.5f)
         };
 
         // Gravity: VRoid usually keeps hair up with stiffness instead of gravity; reduce the
@@ -1155,12 +1160,12 @@ public sealed class AvatarConverter
             parameter.Nodes.Add(new OsageNodeParameter
             {
                 Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale),
-                Weight = templateNode?.Weight ?? 1.0f,
-                InertialCancel = templateNode?.InertialCancel ?? 0,
-                HingeYMin = templateNode?.HingeYMin ?? -90,
-                HingeYMax = templateNode?.HingeYMax ?? 90,
-                HingeZMin = templateNode?.HingeZMin ?? -90,
-                HingeZMax = templateNode?.HingeZMax ?? 90
+                Weight = Safe(templateNode?.Weight, 1.0f, 0.5f, 3),
+                InertialCancel = Safe(templateNode?.InertialCancel, 0, 0, 1),
+                HingeYMin = Safe(templateNode?.HingeYMin, -90, -90, -30),
+                HingeYMax = Safe(templateNode?.HingeYMax, 90, 30, 90),
+                HingeZMin = Safe(templateNode?.HingeZMin, -90, -90, -30),
+                HingeZMax = Safe(templateNode?.HingeZMax, 90, 30, 90)
             });
         }
 

@@ -143,4 +143,38 @@ public class TextureVariantTests
         else
             Assert.Empty(limited);
     }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void UnusualStockPhysicsCannotMakeChainsRunAway(string sample)
+    {
+        // A belt-like stock chain (Rin's baseline made hair and skirts stretch without end).
+        var wild = new MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter
+        {
+            Name = "c_belt_osg", Force = 1.5f, ForceGain = 4, AirResistance = 0, Friction = 0, Stiffness = 0,
+            HingeY = 0, HingeZ = 0, MoveCancel = 3, RotationY = 2, RotationZ = 2, CollisionType = 3, CollisionRadius = 5
+        };
+        for (int i = 0; i < 4; i++)
+            wild.Nodes.Add(new MikuMikuLibrary.Objects.Extra.Parameters.OsageNodeParameter
+                { Weight = 500, InertialCancel = -2, HingeYMin = 0, HingeYMax = 0, HingeZMin = 0, HingeZMax = 0 });
+        Assert.False(VRoidDiva.Game.GameData.IsPlausibleOsage(wild));
+
+        var result = new AvatarConverter(VrmModel.Load(Samples.PathOf(sample)), SyntheticGame.Create(wild),
+            new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64 }, mOutput.WriteLine).Convert();
+        Assert.All(result.SkinParameters.Parameters, p =>
+        {
+            Assert.InRange(p.Force, 0.002f, 0.05f);
+            Assert.InRange(p.AirResistance, 0.05f, 1);
+            Assert.InRange(p.Friction, 0.1f, 1);
+            Assert.InRange(p.MoveCancel, 0, 0.5f);
+            Assert.Equal(0, p.RotationY);
+            Assert.Equal(0u, p.CollisionType);
+            Assert.All(p.Nodes, n =>
+            {
+                Assert.InRange(n.Weight, 0.01f, 3 * 3);
+                Assert.InRange(n.InertialCancel, 0, 1);
+                Assert.True(n.HingeYMax >= 1 && n.HingeZMax >= 1, $"{p.Name} hinge {n.HingeYMax}");
+            });
+        });
+    }
 }

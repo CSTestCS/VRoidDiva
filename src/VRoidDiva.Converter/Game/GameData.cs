@@ -538,7 +538,10 @@ public sealed class GameData : IDisposable
                 $"; shaders: {string.Join(", ", obj.Materials.Select(x => x.ShaderName).Distinct())}");
         }
 
-        // A stock osage parameter set (hair of the default costume) as the physics baseline.
+        // A stock osage parameter (hair or skirt of the default costume) as the physics baseline.
+        // Every chain of every file is considered: the first one can be anything (Rin's is a belt,
+        // whose settings made hair and skirts stretch without end).
+        var candidates = new List<(OsageSkinParameter Parameter, string File)>();
         foreach (string obj in ReferenceObjects)
         {
             var bytes = ReadFile($"rom/skin_param/ext_skp_{obj.ToLowerInvariant()}.txt");
@@ -548,19 +551,43 @@ public sealed class GameData : IDisposable
             try
             {
                 var set = BinaryFile.Load<OsageSkinParameterSet>(new MemoryStream(bytes));
-                OsageTemplate = set.Parameters.FirstOrDefault(x => x.Nodes.Count > 1) ?? set.Parameters.FirstOrDefault();
-                if (OsageTemplate != null)
-                {
-                    log?.Invoke($"Physics baseline: {OsageTemplate.Name} from ext_skp_{obj.ToLowerInvariant()}.txt");
-                    break;
-                }
+                candidates.AddRange(set.Parameters.Select(x => (x, $"ext_skp_{obj.ToLowerInvariant()}.txt")));
             }
             catch (Exception e)
             {
                 log?.Invoke($"  ext_skp_{obj.ToLowerInvariant()}.txt could not be read: {e.Message}");
             }
         }
+
+        var best = candidates.Where(x => IsPlausibleOsage(x.Parameter))
+            .OrderByDescending(x => OsageScore(x.Parameter.Name))
+            .ThenByDescending(x => x.Parameter.Nodes.Count)
+            .FirstOrDefault();
+        OsageTemplate = best.Parameter;
+        log?.Invoke(OsageTemplate != null
+            ? $"Physics baseline: {OsageTemplate.Name} from {best.File} ({candidates.Count} stock chains considered)"
+            : $"Physics baseline: built-in defaults (none of {candidates.Count} stock chains was usable)");
     }
+
+    /// <summary>Hair first, then skirts, then anything else that swings; belts and ties last.</summary>
+    private static int OsageScore(string name)
+    {
+        string n = (name ?? "").ToLowerInvariant();
+        if (n.Contains("hair") || n.Contains("kami"))
+            return 3;
+        if (n.Contains("skirt") || n.Contains("skt"))
+            return 2;
+        if (n.Contains("belt") || n.Contains("tie") || n.Contains("ribbon") || n.Contains("chain"))
+            return 0;
+        return 1;
+    }
+
+    /// <summary>Values a normal hanging chain has; anything else is not used as a baseline.</summary>
+    internal static bool IsPlausibleOsage(OsageSkinParameter p) =>
+        p.Nodes.Count > 1 && p.Force > 0 && p.Force <= 0.1f && p.AirResistance > 0 && p.AirResistance <= 1 &&
+        p.Friction >= 0 && p.Friction <= 1 && p.MoveCancel >= 0 && p.MoveCancel <= 1 && p.Stiffness >= 0 && p.Stiffness <= 1 &&
+        p.Nodes.All(n => n.Weight > 0.1f && n.Weight <= 5 && n.InertialCancel >= 0 && n.InertialCancel <= 1) &&
+        float.IsFinite(p.Force + p.ForceGain + p.AirResistance + p.RotationY + p.RotationZ + p.HingeY + p.HingeZ);
 
     /// <summary>Bones taken from the face object (eyes, eyelids, brows, lips).</summary>
     public List<string> FaceBones { get; } = new();
