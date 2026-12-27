@@ -23,6 +23,14 @@ public static class SyntheticGame
         ("kl_ago_wj", new(0, 1.43f, 0.03f), "j_kao_wj"),
         ("kl_eye_l_wj", new(0.03f, 1.49f, 0.07f), "j_kao_wj"),
         ("kl_eye_r_wj", new(-0.03f, 1.49f, 0.07f), "j_kao_wj"),
+        ("tl_eyelid_l_a_wj", new(0.03f, 1.5f, 0.08f), "j_kao_wj"),
+        ("tl_eyelid_r_a_wj", new(-0.03f, 1.5f, 0.08f), "j_kao_wj"),
+        ("tl_mayu_l_wj", new(0.03f, 1.52f, 0.085f), "j_kao_wj"),
+        ("tl_mayu_r_wj", new(-0.03f, 1.52f, 0.085f), "j_kao_wj"),
+        ("tl_kuti_u_wj", new(0, 1.415f, 0.095f), "j_kao_wj"),
+        ("tl_kuti_d_wj", new(0, 1.411f, 0.095f), "j_kao_wj"),
+        ("tl_kuti_l_wj", new(0.02f, 1.413f, 0.09f), "j_kao_wj"),
+        ("tl_kuti_r_wj", new(-0.02f, 1.413f, 0.09f), "j_kao_wj"),
         ("kl_waki_l_wj", new(0.02f, 1.33f, 0), "kl_mune_b_wj"),
         ("j_kata_l_wj_cu", new(0.12f, 1.32f, 0), "kl_waki_l_wj"),
         ("j_ude_l_wj", new(0.34f, 1.2f, 0), "j_kata_l_wj_cu"),
@@ -63,7 +71,7 @@ public static class SyntheticGame
         {
             Matrix4x4.Invert(Bind(name, position), out var inverse);
             var info = new BoneInfo { Name = name, Id = id++, InverseBindPoseMatrix = inverse };
-            var target = name is "j_kao_wj" or "kl_ago_wj" or "kl_eye_l_wj" or "kl_eye_r_wj" ? head : body;
+            var target = name is "j_kao_wj" or "kl_ago_wj" or "kl_eye_l_wj" or "kl_eye_r_wj" || name.StartsWith("tl_") ? head : body;
             target.Skin.Bones.Add(info);
             if (name == "j_kao_wj")
                 body.Skin.Bones.Add(new BoneInfo { Name = name, Id = info.Id, InverseBindPoseMatrix = inverse });

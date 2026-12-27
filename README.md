@@ -29,6 +29,8 @@ Put a text file with the same name next to the model (`Sakura.txt` next to `Saku
 name = Sakura (Summer)   # module name shown in the game
 character = RIN          # MIKU (default), RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO
 lip_sync = 1.0           # strength of the mouth blend shapes; 0 or off disables lip sync
+expressions = 1.0        # strength of the smile/angry/sad/surprised blend shapes; 0 or off disables them
+blink = 1.0              # strength of blinking and closed eyes; 0 or off disables it
 texture_size = 2048      # largest texture size; 1024 saves memory
 
 # physics (multipliers: 1 = default, 0.5 = half, 2 = double)
@@ -38,7 +40,7 @@ hair_weight = 1
 hair_stiffness = 1
 other_weight = 1         # other swinging parts: bust, ribbons, hoods...
 other_stiffness = 1
-collision_size = 1       # size of the hip and leg collisions skirts slide over
+collision_size = 1       # size of every physics collision (the VRM's own colliders, recreated)
 skirt_flare = 0          # degrees the skirt's resting shape is turned outward (e.g. 15)
 ```
 
@@ -84,8 +86,11 @@ data is included in the mod.
   character's, and turned to face the same way (VRM 0.x models face backwards in their file).
 - **Physics.** VRoid spring bones (hair, skirt, ribbons, accessories) become the game's own
   physics chains ("osage"). Stiffness and drag come from the avatar's spring settings,
-  layered over the character's stock hair parameters, and the avatar's spring colliders
-  become physics collisions, so hair stays out of the head and body.
+  layered over the character's stock hair parameters. The avatar's own VRM spring
+  colliders (spheres and capsules) are recreated as the game's ball and capsule
+  collisions at the same places and sizes; only body parts the VRM leaves uncovered under a
+  skirt (hips, thighs) get collisions fitted to the avatar's mesh. Parts named "skirt" in the
+  VRM (including shirt and coat tails) use skirt physics.
 - **Lip sync with the avatar's own blend shapes.** The face is deformed only by the
   avatar's VRoid mouth blend shapes **A, I, U, E and O**. No bones are added to the face.
   The game still animates the character's hidden lip bones from each song's mouth data.
@@ -94,6 +99,17 @@ data is included in the mod.
   apart tells wide shapes (I, E) from rounded ones (U, O). The DLL then blends the
   matching blend shapes into the avatar's face mesh on the GPU. If an avatar lacks one of
   the shapes, a partly opened A is used in its place.
+- **Blinking, expressions and gaze from the avatar's own blend shapes.** The game animates
+  the hidden face bones (eyelids, eye rims, brows, mouth corners, eyes) from each song's
+  expression and eye data. The converter stores where those bones sit on a neutral face; the
+  DLL compares each frame with it. Closing eyelids show the avatar's **blink** (one eye:
+  **blinkLeft/blinkRight**). Raised mouth corners show **happy** with closed eyes, or **relaxed**
+  with open ones. Lowered brows show **angry**, raised brows show **surprised**, and lowered
+  mouth corners show **sad**. Avatars whose eyes look around with blend shapes rather
+  than eye bones also get **lookUp/Down/Left/Right**.
+- **Every performer at once.** Each performer has its own face. Several performers can wear
+  the same avatar: each extra one draws from its own copy of the face mesh. A hook on the
+  game's mesh draw tells them apart by where the face is.
 - **Materials and textures.** Base color textures (with transparency for hair tips,
   eyelashes and similar) are converted to the game's compressed texture format.
 
@@ -109,20 +125,19 @@ The module replaces the whole default costume, so none of Miku's own body shows 
   right places. The simulation follows the game's documented node types, but it has not
   been checked frame by frame against the real game. If something looks wrong in game,
   please open an issue and attach `mods\VRoidDiva\VRoidDiva.log`.
-- **Lip sync depends on the game version.** It reads the game's performers at fixed
-  addresses for Mega Mix+ version 1.03, the current Steam version. On any other version, lip
-  sync turns itself off (see `VRoidDiva-runtime.log`) and the rest of the mod still works.
-  The rules that map lip bone positions to A/I/U/E/O shapes are tuned estimates. They have
-  not been tuned against the real game, which makes them the part most likely to need
-  adjusting.
-- **Blinking and facial expressions** (smile, angry…) are not converted yet. Only the
-  mouth uses blend shapes.
+- **The face depends on the game version.** It reads the game's performers at fixed
+  addresses for Mega Mix+ version 1.03, the current Steam version. On any other version,
+  the face turns itself off (see `VRoidDiva-runtime.log`) and the rest of the mod still
+  works. The rules that map face bones to blend shapes are tuned estimates. They have not
+  been tuned against the real game, which makes them the part most likely to need
+  adjusting. The runtime log lists what the face bones did and which shapes they gave
+  during a performer's first 15 seconds on stage.
 - **Shading.** VRoid's MToon toon shading (outlines, shade color, rim light) is replaced
   by the game's standard cloth and skin shaders using the avatar's base color textures.
 - **Feet.** Each joint follows the game's rotations at the avatar's own lengths, so an
   avatar with much shorter or longer legs than the character may float slightly or dip into
   the floor in crouching poses.
-- **Module select picture.** New modules have no thumbnail image on the select screen.
+- **Module select picture.** Without a PNG next to the model, a new module has no picture on the select screen.
 - **IDs.** Each avatar gets a module ID, item number, costume ID, object set, object and
   texture IDs that neither the game
   (including DLC) nor any other mod in your `mods` folder uses. Module IDs stay below 2000,
@@ -140,8 +155,11 @@ The mod has two parts:
   Its `Init` runs the converter before the game reads its databases. For lip sync, `D3DInit`
   hooks `ID3D11Device::CreateBuffer`. The hook recognises each avatar's face vertex buffer
   by its exact vertex positions and creates it as an updatable buffer. `OnFrame` then
-  reads each performer's lip bones and rewrites the face vertices with the blended
-  blend shapes. The converter writes the blend shapes to `morph/*.vdm`.
+  reads each performer's face bones and rewrites the face vertices with the blended
+  blend shapes. The converter writes the blend shapes and the neutral face to
+  `morph/*.vdm`. `src/VRoidDivaLoader/hook.c` is a small x64 function hook for the game's
+  sub-mesh draw. It moves only instructions it fully decodes and otherwise refuses the hook.
+  With the hook, extra performers wearing the same avatar draw from their own face buffer.
   The DLL also hides the character's base head, which costume items do not replace. The
   `.vdm` format can carry a runtime retargeting table (off by default: the game evaluates the
   constraint blocks itself).

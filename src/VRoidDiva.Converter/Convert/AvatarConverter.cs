@@ -26,6 +26,12 @@ public sealed class ConvertOptions
     /// <summary>Multiplies the avatar's mouth blend shapes when the game applies them (0 disables lip sync).</summary>
     public float LipSyncStrength = 1.0f;
 
+    /// <summary>Strength of the facial expressions (happy, angry, sad, relaxed, surprised) the game's face shows; 0 disables.</summary>
+    public float ExpressionStrength = 1.0f;
+
+    /// <summary>Strength of blinking (and closed eyes); 0 disables.</summary>
+    public float BlinkStrength = 1.0f;
+
     /// <summary>
     /// Diagnostic: adds variants of the body (stock material; rigid hip skinning; both) that the
     /// costume shows in place of the body, to find which part keeps the body from being visible.
@@ -72,8 +78,17 @@ public sealed class ConvertResult
     public int OsageChains;
     public bool LipSync;
 
-    /// <summary>The avatar's A/I/U/E/O mouth blend shapes per DIVA mesh, applied at runtime by VRoidDiva.dll.</summary>
+    /// <summary>The avatar's mouth, eye and expression blend shapes per DIVA mesh, applied at runtime by VRoidDiva.dll.</summary>
     public List<MorphMesh> Morphs = new();
+
+    /// <summary>Stock face bones at rest (neutral face) in the head bone's frame, for the runtime's expression reading.</summary>
+    public List<FaceRestBone> FaceRest = new();
+
+    /// <summary>Which shapes (MorphMesh.Shapes) the avatar has, as bits.</summary>
+    public uint ShapeMask;
+
+    /// <summary>World up, the stock character's forward and its left side, in the head bone's frame.</summary>
+    public Vector3 HeadUp = Vector3.UnitY, HeadForward = Vector3.UnitZ, HeadLeft = Vector3.UnitX;
 
     /// <summary>Stock lip bones at bind pose (mouth closed): upper-lower lip gap and corner-to-corner width.</summary>
     public float MouthRestGap;
@@ -83,6 +98,7 @@ public sealed class ConvertResult
 
     /// <summary>Skirt physics rest shapes (joint positions, DIVA world) and the body capsules they drape over.</summary>
     public List<List<Vector3>> SkirtRest = new();
+    public List<List<(Vector3 A, Vector3 B, float Radius)>> SkirtShapes = new(); // per SkirtRest chain
     public List<(Vector3 A, Vector3 B, float Radius)> BodyCapsules = new();
     public int DrapedSegments;
 }
@@ -97,10 +113,27 @@ public sealed class MorphMesh
     public const int VisemeCount = 5;
     public static readonly string[] Visemes = { "aa", "ih", "ou", "ee", "oh" };
 
+    /// <summary>Every shape the runtime can apply, in file order (A I U E O first).</summary>
+    public static readonly string[] Shapes =
+    {
+        "aa", "ih", "ou", "ee", "oh", "blink", "blinkLeft", "blinkRight", "happy", "angry", "sad", "relaxed", "surprised",
+        "lookUp", "lookDown", "lookLeft", "lookRight"
+    };
+
+    public static int ShapeCount => Shapes.Length;
+
     public string Name;
     public Vector3[] Positions;
     public int[] Vertices;
-    public Vector3[][] Deltas;
+    public Vector3[][] Deltas; // [shape][morphed vertex], null when the avatar lacks the shape
+}
+
+/// <summary>A stock face bone at rest: its game bone index and its matrix in the head bone's frame (row vectors).</summary>
+public sealed class FaceRestBone
+{
+    public int MotionIndex;
+    public string Name;
+    public Matrix4x4 Relative;
 }
 
 /// <summary>
@@ -284,7 +317,12 @@ public sealed class AvatarConverter
                 continue;
 
             if (!reference.IsEx)
-                return candidate;
+            {
+                // A constraint can only follow a bone the game's skeleton has (when that is known).
+                if (mGame.SkeletonBones.Count == 0 || mGame.SkeletonBones.Contains(candidate))
+                    return candidate;
+                continue;
+            }
 
             if (TryCopyExDependencies(candidate))
                 return candidate;
@@ -593,9 +631,6 @@ public sealed class AvatarConverter
     private void BuildOsage()
     {
         var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0 };
-        mSkirtRoots = mModel.SpringChains
-            .Where(c => c.Joints.Count > 0 && ChainKind(c, c.Joints, NearestEx(mModel.Nodes[c.Joints[0].Node].Parent)) == ChainType.Skirt)
-            .Select(c => DivaPosition(c.Joints[0].Node)).ToList();
         int chainIndex = 0;
         var used = new HashSet<int>(mExByNode.Keys);
 
@@ -745,13 +780,15 @@ public sealed class AvatarConverter
     private ChainType ChainKind(SpringChain chain, List<SpringJoint> joints, ExBone parent)
     {
         string names = (chain.Name + " " + string.Join(" ", joints.Take(2).Select(x => mModel.Nodes[x.Node].Name))).ToUpperInvariant();
+        // Whatever the avatar calls a skirt (skirts, shirt and coat tails) gets skirt physics, wherever it hangs.
         if (names.Contains("SKIRT") || names.Contains("SKT"))
             return ChainType.Skirt;
         if (names.Contains("HAIR") || names.Contains("BANG") || names.Contains("PONY") || names.Contains("TAIL"))
             return ChainType.Hair;
         if (names.Contains("BUST") || names.Contains("BREAST"))
             return ChainType.Other;
-        if (parent != null && (parent.Name is "vrd_hips" or "vrd_leftUpperLeg" or "vrd_rightUpperLeg"))
+        if (parent != null && (parent.Name is "vrd_hips" or "vrd_leftUpperLeg" or "vrd_rightUpperLeg") &&
+            !names.Contains("BUST") && !names.Contains("BREAST"))
             return ChainType.Skirt;
         if (parent != null && parent.Name == "vrd_head")
             return ChainType.Hair;
@@ -765,14 +802,34 @@ public sealed class AvatarConverter
         public float Radius, MeshRadius;
     }
 
-    private List<Vector3> mSkirtRoots = new();
+    private const float MaxDrapeDegrees = 50;
     private int mDrapedSegments, mSkirtSegments;
     private float mDrapeMaxAngle;
 
-    /// <summary>Collision shapes in DIVA world space at bind pose: the body capsules and the chain's VRM colliders.</summary>
-    private List<(Vector3 A, Vector3 B, float Radius)> SolidShapes(SpringChain chain)
+    /// <summary>A collision shape in DIVA world space at bind pose, attached to one of the avatar's bones.</summary>
+    private sealed class Shape
     {
-        var shapes = BodyCapsules().Select(c => (c.A, c.B, c.Radius)).ToList();
+        public string Owner;
+        public Vector3 A, B;
+        public float Radius;
+        public bool Capsule;
+        public bool FromVrm;
+    }
+
+    private readonly Dictionary<SpringChain, List<Shape>> mChainShapes = new();
+
+    /// <summary>
+    /// The chain's collision shapes: the VRM's own colliders, recreated as they are (sphere or
+    /// capsule, same place and size; times collision_size). A skirt also gets a capsule fitted to
+    /// the hips or a leg, but only for a part the VRM gives it no collider on.
+    /// </summary>
+    private List<Shape> ChainShapes(SpringChain chain, ChainType kind)
+    {
+        if (mChainShapes.TryGetValue(chain, out var cached))
+            return cached;
+
+        float size = mOptions.Physics.CollisionSize;
+        var shapes = new List<Shape>();
         foreach (var collider in chain.Colliders.Distinct())
         {
             if (collider.Node < 0 || collider.Node >= mModel.Nodes.Count || collider.Radius <= 0)
@@ -780,9 +837,21 @@ public sealed class AvatarConverter
             var world = mModel.Nodes[collider.Node].World;
             var head = ToDiva(Vector3.Transform(collider.Offset, world));
             var tail = collider.IsCapsule ? ToDiva(Vector3.Transform(collider.Tail, world)) : head;
-            shapes.Add((head, tail, collider.Radius * mResult.Scale));
+            shapes.Add(new Shape
+            {
+                Owner = NearestEx(collider.Node).Name, A = head, B = tail, Radius = collider.Radius * mResult.Scale * size,
+                Capsule = collider.IsCapsule, FromVrm = true
+            });
         }
 
+        if (kind == ChainType.Skirt)
+        {
+            var covered = shapes.Select(x => x.Owner).ToHashSet();
+            foreach (var capsule in BodyCapsules().Where(c => !covered.Contains(c.Owner)))
+                shapes.Add(new Shape { Owner = capsule.Owner, A = capsule.A, B = capsule.B, Radius = capsule.Radius, Capsule = true });
+        }
+
+        mChainShapes[chain] = shapes;
         return shapes;
     }
 
@@ -801,7 +870,7 @@ public sealed class AvatarConverter
     /// </summary>
     private List<Vector3> DrapeSkirt(SpringChain chain, List<SpringJoint> joints, Vector3 root, List<Vector3> directions, List<float> lengths)
     {
-        var shapes = SolidShapes(chain);
+        var shapes = ChainShapes(chain, ChainType.Skirt);
         int hips = mModel.Human("hips");
         var axis = hips >= 0 ? DivaPosition(hips) : root;
         float flare = mOptions.Physics.SkirtFlare * MathF.PI / 180;
@@ -826,33 +895,48 @@ public sealed class AvatarConverter
                 turnAxis = Vector3.Normalize(turnAxis);
 
             Vector3 Turned(float angle) => canTurn ? Vector3.Normalize(Vector3.Transform(direction, Quaternion.CreateFromAxisAngle(turnAxis, angle))) : direction;
-            bool Clear(Vector3 d)
+
+            // A shape the segment already starts in cannot be cleared by turning it (the game pushes
+            // the joint out instead); only the others count.
+            var segmentStart = start;
+            var relevant = shapes.Where(x => SegmentDistance(segmentStart, x.A, x.B) >= x.Radius).ToList();
+            float Clearance(Vector3 d)
             {
+                float worst = float.MaxValue;
                 foreach (float t in new[] { 0.5f, 1.0f })
                 {
                     var point = start + d * lengths[i] * t;
-                    foreach (var (a, b, radius) in shapes)
-                    {
-                        if (SegmentDistance(point, a, b) < radius + margin)
-                            return false;
-                    }
+                    foreach (var shape in relevant)
+                        worst = MathF.Min(worst, SegmentDistance(point, shape.A, shape.B) - shape.Radius - margin);
                 }
-                return true;
+                return worst;
             }
 
             float chosen = 0;
-            if (!Clear(Turned(0)))
+            if (Clearance(Turned(0)) < 0)
             {
-                chosen = 85 * MathF.PI / 180;
-                for (float angle = 2.5f; angle <= 85; angle += 2.5f)
+                // The smallest turn that clears every shape; if none within the limit, the turn with
+                // the most room (never a flat disc).
+                float best = Clearance(Turned(0)), bestAngle = 0;
+                chosen = -1;
+                for (float angle = 2.5f; angle <= MaxDrapeDegrees; angle += 2.5f)
                 {
-                    if (Clear(Turned(angle * MathF.PI / 180)))
+                    float clearance = Clearance(Turned(angle * MathF.PI / 180));
+                    if (clearance >= 0)
                     {
                         chosen = angle * MathF.PI / 180;
                         break;
                     }
+                    if (clearance > best + 1e-4f)
+                    {
+                        best = clearance;
+                        bestAngle = angle;
+                    }
                 }
-                mDrapedSegments++;
+                if (chosen < 0)
+                    chosen = bestAngle * MathF.PI / 180;
+                if (chosen > 0)
+                    mDrapedSegments++;
             }
 
             if (i == 0)
@@ -867,6 +951,7 @@ public sealed class AvatarConverter
         }
 
         mResult.SkirtRest.Add(rest);
+        mResult.SkirtShapes.Add(shapes.Select(x => (x.A, x.B, x.Radius)).ToList());
         mResult.DrapedSegments = mDrapedSegments;
         return result;
     }
@@ -933,31 +1018,14 @@ public sealed class AvatarConverter
             distances.Sort();
             // 90% of the vertices, but no more than 1.3 x the median: flared clothes and shoes don't count.
             float meshRadius = MathF.Min(distances[(int)(distances.Count * 0.9f)], 1.3f * distances[distances.Count / 2]);
+            AddFitted(ownerHuman, a, b, meshRadius);
+        }
+
+        void AddFitted(string ownerHuman, Vector3 a, Vector3 b, float meshRadius)
+        {
+            if (!mExByName.ContainsKey("vrd_" + ownerHuman))
+                return;
             float radius = meshRadius * mOptions.Physics.CollisionSize;
-
-            // A skirt's root is fixed: it must never be inside a capsule (the game then ignores the
-            // collision). The hips capsule slides down (it still covers the seat), a leg capsule
-            // starts further down the leg; only then is the radius reduced.
-            float margin = 0.02f * mResult.Scale;
-            bool RootsClear(Vector3 pa, Vector3 pb, float r) => mSkirtRoots.All(x => SegmentDistance(x, pa, pb) >= r + margin);
-            if (ownerHuman == "hips")
-            {
-                for (float drop = 0; drop <= radius && !RootsClear(a, b, radius); drop += 0.005f * mResult.Scale)
-                {
-                    a.Y -= 0.005f * mResult.Scale;
-                    b.Y -= 0.005f * mResult.Scale;
-                }
-            }
-            else
-            {
-                var full = b - a;
-                for (float t = 0; t <= 0.5f && !RootsClear(a, b, radius); t += 0.02f)
-                    a += full * 0.02f;
-            }
-
-            foreach (var root in mSkirtRoots)
-                radius = MathF.Min(radius, SegmentDistance(root, a, b) - margin);
-
             if (radius > 0.01f * mResult.Scale)
                 mBodyCapsules.Add(new BodyCapsule { Owner = "vrd_" + ownerHuman, A = a, B = b, Radius = radius, MeshRadius = meshRadius });
         }
@@ -966,16 +1034,25 @@ public sealed class AvatarConverter
         int hips = Node("hips"), leftLeg = Node("leftUpperLeg"), rightLeg = Node("rightUpperLeg");
         if (hips >= 0 && leftLeg >= 0 && rightLeg >= 0)
         {
-            // Hips: across the leg joints, moved to the middle of the pelvis (the seat is behind the joints).
+            // Hips: a side-to-side capsule in the middle of the pelvis (the seat is behind the leg
+            // joints), as wide as the hips themselves: like the three hip spheres VRoid makes.
             var a = DivaPosition(leftLeg);
             var b = DivaPosition(rightLeg);
-            var points = targets[hips];
-            if (points.Count > 0)
+            var mid = (a + b) / 2;
+            float legY = mid.Y;
+            var points = targets[hips].Where(p => p.Y > legY - 0.12f * mResult.Scale && p.Y < legY + 0.14f * mResult.Scale).ToList();
+            if (points.Count >= 20)
             {
                 var center = points.Aggregate(Vector3.Zero, (x, y) => x + y) / points.Count;
-                var mid = (a + b) / 2;
-                var shift = new Vector3(0, Math.Clamp(center.Y - mid.Y, 0, 0.08f * mResult.Scale), center.Z - mid.Z);
-                Add("hips", a + shift, b + shift, points, false);
+                center.X = mid.X;
+                center.Y = Math.Clamp(center.Y, legY, legY + 0.08f * mResult.Scale);
+                var sides = points.Select(p => MathF.Abs(p.X - center.X)).OrderBy(x => x).ToList();
+                var across = points.Select(p => new Vector2(p.Y - center.Y, p.Z - center.Z).Length()).OrderBy(x => x).ToList();
+                float halfWidth = sides[(int)(sides.Count * 0.9f)];
+                float depth = MathF.Min(across[(int)(across.Count * 0.9f)], 1.3f * across[across.Count / 2]);
+                float half = MathF.Max(0, halfWidth - depth);
+                var side = Vector3.Normalize(new Vector3(b.X - a.X, 0, b.Z - a.Z));
+                AddFitted("hips", center - side * half, center + side * half, depth);
             }
         }
 
@@ -992,17 +1069,19 @@ public sealed class AvatarConverter
         return mBodyCapsules;
     }
 
-    private const int MaxCollisionsPerChain = 8;
+    private const int MaxCollisionsPerChain = 12;
     private int mCollisionCount;
 
-    private OsageCollisionParameter CapsuleCollision(BodyCapsule capsule)
+    /// <summary>A shape as a DIVA osage collision: type 1 ball (sphere), 2 cylinder (capsule), in its bone's frame.</summary>
+    private OsageCollisionParameter ShapeCollision(Shape shape)
     {
-        var owner = mExByName[capsule.Owner];
-        var collision = new OsageCollisionParameter { Type = 2u, Radius = capsule.Radius };
+        var owner = mExByName[shape.Owner];
+        bool capsule = shape.Capsule && Vector3.DistanceSquared(shape.A, shape.B) > 1e-10f;
+        var collision = new OsageCollisionParameter { Type = capsule ? 2u : 1u, Radius = shape.Radius };
         collision.Bone0.Name = owner.Name;
-        collision.Bone0.Position = Vector3.Transform(capsule.A - owner.Position, Quaternion.Inverse(owner.Rotation));
+        collision.Bone0.Position = Vector3.Transform(shape.A - owner.Position, Quaternion.Inverse(owner.Rotation));
         collision.Bone1.Name = owner.Name;
-        collision.Bone1.Position = Vector3.Transform(capsule.B - owner.Position, Quaternion.Inverse(owner.Rotation));
+        collision.Bone1.Position = Vector3.Transform((capsule ? shape.B : shape.A) - owner.Position, Quaternion.Inverse(owner.Rotation));
         return collision;
     }
 
@@ -1068,52 +1147,16 @@ public sealed class AvatarConverter
             });
         }
 
-        // Collisions: the avatar's own colliders, closest to the chain first (max 12).
-        var chainCenter = joints.Select(x => DivaPosition(x.Node)).Aggregate(Vector3.Zero, (a, b) => a + b) / joints.Count;
-        var collisions = new List<(float Distance, OsageCollisionParameter Collision, bool Reachable)>();
-        var chainRoot = DivaPosition(joints[0].Node);
-        float chainReach = block.Nodes.Sum(x => x.Length) + 0.03f * mResult.Scale;
-
-        foreach (var collider in chain.Colliders.Distinct())
-        {
-            if (collider.Node < 0 || collider.Node >= mModel.Nodes.Count || collider.Radius <= 0)
-                continue;
-
-            var owner = NearestEx(collider.Node);
-            var world = mModel.Nodes[collider.Node].World;
-            var head = ToDiva(Vector3.Transform(collider.Offset, world));
-            var tail = collider.IsCapsule ? ToDiva(Vector3.Transform(collider.Tail, world)) : head;
-
-            var collision = new OsageCollisionParameter
-            {
-                Type = collider.IsCapsule ? 2u : 1u,
-                Radius = collider.Radius * mResult.Scale
-            };
-            collision.Bone0.Name = owner.Name;
-            collision.Bone0.Position = Vector3.Transform(head - owner.Position, Quaternion.Inverse(owner.Rotation));
-            collision.Bone1.Name = owner.Name;
-            collision.Bone1.Position = Vector3.Transform(tail - owner.Position, Quaternion.Inverse(owner.Rotation));
-            var span = tail - head;
-            float along = span.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(chainRoot - head, span) / span.LengthSquared(), 0, 1) : 0;
-            bool reachable = Vector3.Distance(chainRoot, head + along * span) <= chainReach + collision.Radius;
-            collisions.Add((Vector3.Distance(head, chainCenter), collision, reachable));
-        }
-
-        // Only shapes the chain can reach (every node is tested against every shape each frame):
-        // skirts first get the capsules fitted to the hips and legs, then the avatar's own colliders.
-        var root = DivaPosition(joints[0].Node);
+        // Collisions: the VRM's own colliders (plus fitted hips/legs where a skirt has none), only
+        // the ones the chain can reach, nearest first: every node is tested against every shape.
+        var jointPositions = joints.Select(x => DivaPosition(x.Node)).ToList();
+        var root = jointPositions[0];
         float reach = block.Nodes.Sum(x => x.Length) + 0.03f * mResult.Scale;
-        bool Reachable(Vector3 a, Vector3 b, float radius)
-        {
-            var ab = b - a;
-            float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(root - a, ab) / ab.LengthSquared(), 0, 1) : 0;
-            return Vector3.Distance(root, a + t * ab) <= reach + radius;
-        }
-
-        var ordered = new List<OsageCollisionParameter>();
-        if (kind == ChainType.Skirt)
-            ordered.AddRange(BodyCapsules().Where(c => Reachable(c.A, c.B, c.Radius)).Select(CapsuleCollision));
-        ordered.AddRange(collisions.Where(x => x.Reachable).OrderBy(x => x.Distance).Select(x => x.Collision));
+        var ordered = ChainShapes(chain, kind)
+            .Where(x => SegmentDistance(root, x.A, x.B) <= reach + x.Radius)
+            .OrderBy(x => jointPositions.Min(p => SegmentDistance(p, x.A, x.B) - x.Radius))
+            .Select(ShapeCollision)
+            .ToList();
         parameter.Collisions.AddRange(ordered.Take(MaxCollisionsPerChain));
         mCollisionCount += parameter.Collisions.Count;
         return parameter;
@@ -1121,40 +1164,65 @@ public sealed class AvatarConverter
 
     // ------------------------------------------------------------------ lip sync
 
+    /// <summary>Game bone indices (mot_bone_index, Mega Mix+) of the face bones the runtime reads.</summary>
+    public static readonly (int Index, string[] Names)[] FaceBoneIndices =
+    {
+        (0x15, new[] { "kl_eye_l", "kl_eye_l_wj", "n_eye_l_wj_ex" }), (0x19, new[] { "kl_eye_r", "kl_eye_r_wj", "n_eye_r_wj_ex" }),
+        (0x1D, new[] { "tl_eyelid_l_a_wj" }), (0x1F, new[] { "tl_eyelid_l_b_wj" }),
+        (0x21, new[] { "tl_eyelid_r_a_wj" }), (0x23, new[] { "tl_eyelid_r_b_wj" }),
+        (0x3F, new[] { "tl_mabu_l_d_b_wj" }), (0x45, new[] { "tl_mabu_l_u_b_wj" }),
+        (0x4D, new[] { "tl_mabu_r_d_b_wj" }), (0x53, new[] { "tl_mabu_r_u_b_wj" }),
+        (0x59, new[] { "tl_mayu_l_wj" }), (0x5F, new[] { "tl_mayu_r_wj" }),
+        (0x2F, new[] { "tl_kuti_l_wj" }), (0x35, new[] { "tl_kuti_r_wj" }),
+        (0x37, new[] { "tl_kuti_u_wj" }), (0x25, new[] { "tl_kuti_d_wj" })
+    };
+
+    /// <summary>
+    /// The avatar's own blend shapes for the mouth (A I U E O), the eyes (blink, look) and the
+    /// expressions (happy, angry, sad, relaxed, surprised), plus the stock face at rest: the runtime
+    /// compares the game's face bones with it to know how far the eyes close, the brows move and
+    /// the mouth corners rise, and blends the avatar's shapes to match. No bone is added to the face.
+    /// </summary>
     private void BuildLipSync()
     {
+        var aBinds = mModel.Expressions.TryGetValue("aa", out var a) && a.Count > 0 ? a : null;
         if (mOptions.LipSyncStrength <= 0)
-        {
             mResult.Notes.Add("Lip sync is turned off in the avatar's settings.");
-            return;
-        }
-
-        if (!mModel.Expressions.TryGetValue("aa", out var aBinds) || aBinds.Count == 0)
-        {
+        else if (aBinds == null)
             mResult.Notes.Add("The avatar has no 'A' mouth blend shape; lip sync is disabled.");
-            return;
-        }
 
         // Shapes the avatar lacks fall back to a partly opened 'A'.
         var fallbackScale = new Dictionary<string, float> { ["ih"] = 0.3f, ["ou"] = 0.4f, ["ee"] = 0.6f, ["oh"] = 0.8f };
         var missing = new List<string>();
+        var present = new HashSet<string>();
         int moved = 0;
+
+        float StrengthOf(string shape) => Array.IndexOf(MorphMesh.Visemes, shape) >= 0
+            ? (aBinds == null ? 0 : mOptions.LipSyncStrength)
+            : shape.StartsWith("blink") ? mOptions.BlinkStrength
+            : shape.StartsWith("look") ? 1
+            : mOptions.ExpressionStrength;
 
         foreach (var primitive in mModel.Primitives)
         {
-            var perViseme = new Vector3[MorphMesh.VisemeCount][];
+            var perShape = new Vector3[MorphMesh.ShapeCount][];
             bool any = false;
 
-            for (int i = 0; i < MorphMesh.VisemeCount; i++)
+            for (int i = 0; i < MorphMesh.ShapeCount; i++)
             {
-                string viseme = MorphMesh.Visemes[i];
-                float scale = mOptions.LipSyncStrength;
-                if (!mModel.Expressions.TryGetValue(viseme, out var binds) || binds.Count == 0)
+                string shape = MorphMesh.Shapes[i];
+                float scale = StrengthOf(shape);
+                // Look shapes only where the avatar's eyes have no bones to turn (they would turn twice).
+                if (scale <= 0 || (shape.StartsWith("look") && !mModel.LooksWithExpressions))
+                    continue;
+                if (!mModel.Expressions.TryGetValue(shape, out var binds) || binds.Count == 0)
                 {
+                    if (i >= MorphMesh.VisemeCount || aBinds == null)
+                        continue;
                     binds = aBinds;
-                    scale *= fallbackScale[viseme];
+                    scale *= fallbackScale[shape];
                     if (primitive == mModel.Primitives[0])
-                        missing.Add(viseme);
+                        missing.Add(shape);
                 }
 
                 Vector3[] total = null;
@@ -1168,7 +1236,8 @@ public sealed class AvatarConverter
 
                 if (total != null && total.Any(x => x.LengthSquared() > 1e-12f))
                 {
-                    perViseme[i] = total;
+                    perShape[i] = total;
+                    present.Add(shape);
                     any = true;
                 }
             }
@@ -1176,17 +1245,23 @@ public sealed class AvatarConverter
             if (!any)
                 continue;
 
-            mVisemeDeltas[primitive] = perViseme;
+            mVisemeDeltas[primitive] = perShape;
             for (int v = 0; v < primitive.Positions.Length; v++)
             {
-                if (perViseme.Any(x => x != null && x[v].LengthSquared() > 1e-12f))
+                if (perShape.Any(x => x != null && x[v].LengthSquared() > 1e-12f))
                     moved++;
             }
         }
 
+        for (int i = 0; i < MorphMesh.ShapeCount; i++)
+        {
+            if (present.Contains(MorphMesh.Shapes[i]))
+                mResult.ShapeMask |= 1u << i;
+        }
+
         if (mVisemeDeltas.Count == 0)
         {
-            mResult.Notes.Add("The avatar's mouth blend shapes do not move any vertex; lip sync is disabled.");
+            mResult.Notes.Add("The avatar's blend shapes do not move any vertex; lip sync and expressions are disabled.");
             return;
         }
 
@@ -1204,8 +1279,42 @@ public sealed class AvatarConverter
         if (left != null && right != null)
             mResult.MouthRestWidth = Vector3.Distance(left.Position, right.Position);
 
+        // The stock face at rest, in the head's frame (axes normalised), and the head's directions.
+        var head = Ref("j_kao_wj");
+        if (head != null && Matrix4x4.Invert(head.BindPose, out var inverseHead))
+        {
+            foreach (var (index, names) in FaceBoneIndices)
+            {
+                var bone = names.Select(Ref).FirstOrDefault(x => x != null);
+                if (bone == null)
+                    continue;
+                var relative = bone.BindPose * inverseHead;
+                var x = Vector3.Normalize(new Vector3(relative.M11, relative.M12, relative.M13));
+                var y = Vector3.Normalize(new Vector3(relative.M21, relative.M22, relative.M23));
+                var z = Vector3.Normalize(new Vector3(relative.M31, relative.M32, relative.M33));
+                relative.M11 = x.X; relative.M12 = x.Y; relative.M13 = x.Z;
+                relative.M21 = y.X; relative.M22 = y.Y; relative.M23 = y.Z;
+                relative.M31 = z.X; relative.M32 = z.Y; relative.M33 = z.Z;
+                mResult.FaceRest.Add(new FaceRestBone { MotionIndex = index, Name = bone.Name, Relative = relative });
+            }
+
+            float facing = Facing(Ref("kl_toe_l_wj")?.Position, Ref("kl_asi_l_wj_co")?.Position ?? Ref("kl_asi_l_wj")?.Position, 1);
+            float leftSide = ((Ref("kl_te_l_wj") ?? Ref("kl_waki_l_wj"))?.Position.X ?? 1) >= 0 ? 1 : -1;
+            Vector3 Local(Vector3 world) => Vector3.Normalize(Vector3.TransformNormal(world, inverseHead));
+            mResult.HeadUp = Local(Vector3.UnitY);
+            mResult.HeadForward = Local(new Vector3(0, 0, facing));
+            mResult.HeadLeft = Local(new Vector3(leftSide, 0, 0));
+        }
+
         mResult.LipSync = true;
-        mLog($"Lip sync: {moved} vertices use the avatar's own A/I/U/E/O blend shapes");
+        var visemes = MorphMesh.Visemes.Where(present.Contains).ToList();
+        var others = MorphMesh.Shapes.Skip(MorphMesh.VisemeCount).Where(present.Contains).ToList();
+        mLog($"Face: {moved} vertices; mouth shapes {(visemes.Count > 0 ? string.Join(" ", visemes) : "none")}; " +
+             $"eye and expression shapes {(others.Count > 0 ? string.Join(" ", others) : "none")}; " +
+             $"stock face bones at rest: {mResult.FaceRest.Count} of {FaceBoneIndices.Length}" +
+             (mResult.FaceRest.Count < FaceBoneIndices.Length
+                 ? $" (missing {string.Join(", ", FaceBoneIndices.Where(f => mResult.FaceRest.All(r => r.MotionIndex != f.Index)).Select(f => f.Names[0]))})"
+                 : ""));
     }
 
     // ------------------------------------------------------------------ object building
@@ -1538,14 +1647,14 @@ public sealed class AvatarConverter
             Name = mesh.Name,
             Positions = mesh.Positions,
             Vertices = vertices.ToArray(),
-            Deltas = new Vector3[MorphMesh.VisemeCount][]
+            Deltas = new Vector3[MorphMesh.ShapeCount][]
         };
 
-        for (int k = 0; k < MorphMesh.VisemeCount; k++)
+        for (int k = 0; k < MorphMesh.ShapeCount; k++)
         {
-            morph.Deltas[k] = new Vector3[vertices.Count];
             if (visemeDeltas[k] == null)
                 continue;
+            morph.Deltas[k] = new Vector3[vertices.Count];
             for (int j = 0; j < vertices.Count; j++)
                 morph.Deltas[k][j] = visemeDeltas[k][vertexOrder[vertices[j]]];
         }

@@ -20,8 +20,8 @@ public static class BoneMap
             ["neck"] = new[] { "kl_kubi", "j_kubi_wj", "n_kubi_wj_ex" },
             ["head"] = new[] { "j_kao_wj", "kl_kao", "cl_kao" },
             ["jaw"] = new[] { "kl_ago_wj", "tl_ago_wj" },
-            ["leftEye"] = new[] { "kl_eye_l_wj", "kl_eye_l" },
-            ["rightEye"] = new[] { "kl_eye_r_wj", "kl_eye_r" }
+            ["leftEye"] = new[] { "kl_eye_l_wj", "kl_eye_l", "n_eye_l_wj_ex" },
+            ["rightEye"] = new[] { "kl_eye_r_wj", "kl_eye_r", "n_eye_r_wj_ex" }
         };
 
         foreach (var (side, s) in new[] { ("left", "l"), ("right", "r") })

@@ -15,6 +15,8 @@ public sealed class AvatarSettings
     public string Character = "MIKU";
     public int MaxTextureSize = 2048;
     public float LipSync = 1.0f;
+    public float Expressions = 1.0f;
+    public float Blink = 1.0f;
     public MaterialSettings Materials = new();
     public PhysicsSettings Physics = new();
     public List<string> Warnings = new(); // lines of the settings file that could not be used
@@ -84,6 +86,24 @@ public sealed class AvatarSettings
                     else
                         settings.Warnings.Add($"lip_sync = {value}: not a number or off, ignored");
                     break;
+                case "expressions":
+                case "blink":
+                    {
+                        float amount;
+                        if (value.Equals("off", StringComparison.OrdinalIgnoreCase))
+                            amount = 0;
+                        else if (!float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out amount))
+                        {
+                            settings.Warnings.Add($"{key} = {value}: not a number or off, ignored");
+                            break;
+                        }
+                        amount = Math.Clamp(amount, 0, 2);
+                        if (key == "blink")
+                            settings.Blink = amount;
+                        else
+                            settings.Expressions = amount;
+                    }
+                    break;
                 case "skirt_flare":
                     if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float flare))
                         settings.Physics.SkirtFlare = Math.Clamp(flare, 0, 60);
@@ -131,7 +151,8 @@ public sealed class AvatarSettings
     }
 
     public override string ToString() =>
-        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{Physics}|" +
+        $"{Name}|{Character}|{MaxTextureSize}|{LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}|" +
+        $"{Expressions.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{Blink.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{Physics}|" +
         System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Materials.Canonical())));
 }
 
@@ -296,6 +317,8 @@ public static class Program
                 foreach (string warning in settings.Warnings)
                     Log($"  settings file: {warning}");
                 Log($"  settings: lip sync {settings.LipSync.ToString(System.Globalization.CultureInfo.InvariantCulture)}, " +
+                    $"expressions {settings.Expressions.ToString(System.Globalization.CultureInfo.InvariantCulture)}, " +
+                    $"blink {settings.Blink.ToString(System.Globalization.CultureInfo.InvariantCulture)}, " +
                     $"texture size {settings.MaxTextureSize}, physics {settings.Physics.Describe()}");
                 try
                 {
@@ -433,6 +456,7 @@ public static class Program
             new ConvertOptions
             {
                 ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
+                ExpressionStrength = settings.Expressions, BlinkStrength = settings.Blink,
                 Materials = settings.Materials,
                 Physics = settings.Physics,
                 DiagnosticVariants = false

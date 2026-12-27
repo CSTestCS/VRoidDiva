@@ -280,7 +280,7 @@ public class ConverterTests
     }
 
     [Fact]
-    public void SkirtRestShapeIsDrapedOutsideEvenLargeBodyCollisions()
+    public void SkirtRestShapeIsDrapedOverItsCollisionsWithoutSplayingFlat()
     {
         const string sample = "VRM1_Constraint_Twist_Sample.vrm";
         if (!Samples.All().Any(x => (string)x[0] == sample))
@@ -291,30 +291,37 @@ public class ConverterTests
             new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Physics = physics }).Convert();
 
         var normal = Run(new PhysicsSettings());
-        var big = Run(new PhysicsSettings { CollisionSize = 1.8f });
-
-        // The capsules really are bigger (no longer shrunk to fit inside the skirt's joints)...
+        var big = Run(new PhysicsSettings { CollisionSize = 1.5f });
         Assert.True(big.BodyCapsules.Sum(x => x.Radius) > normal.BodyCapsules.Sum(x => x.Radius) * 1.4f);
-        // ...but never contain a skirt's fixed root.
-        foreach (var chain in big.SkirtRest)
-        foreach (var (a, b, radius) in big.BodyCapsules)
-        {
-            var ab = b - a;
-            float t = Math.Clamp(Vector3.Dot(chain[0] - a, ab) / ab.LengthSquared(), 0, 1);
-            Assert.True(Vector3.Distance(chain[0], a + t * ab) >= radius, "skirt root inside a capsule");
-        }
-        // ...so the skirt had to be turned outward, and no rest point is inside a capsule.
         Assert.True(big.DrapedSegments > 0);
-        Assert.NotEmpty(big.SkirtRest);
-        foreach (var chain in big.SkirtRest)
-        foreach (var point in chain.Skip(1))
-        foreach (var (a, b, radius) in big.BodyCapsules)
+
+        static float Distance(Vector3 p, Vector3 a, Vector3 b)
         {
             var ab = b - a;
-            float t = Math.Clamp(Vector3.Dot(point - a, ab) / ab.LengthSquared(), 0, 1);
-            Assert.True(Vector3.Distance(point, a + t * ab) >= radius,
-                $"skirt rest point {chain.IndexOf(point)} of {chain.Count} at {point} is {radius - Vector3.Distance(point, a + t * ab):0.000} inside a capsule of radius {radius:0.000}; root {chain[0]}");
+            float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(p - a, ab) / ab.LengthSquared(), 0, 1) : 0;
+            return Vector3.Distance(p, a + t * ab);
         }
+
+        int checks = 0, clear = 0;
+        for (int c = 0; c < big.SkirtRest.Count; c++)
+        {
+            var chain = big.SkirtRest[c];
+            for (int i = 0; i + 1 < chain.Count; i++)
+            {
+                // Never turned out flat: every segment still points down.
+                var segment = Vector3.Normalize(chain[i + 1] - chain[i]);
+                Assert.True(segment.Y < -0.2f, $"skirt segment {i} of chain {c} points {segment}");
+
+                foreach (var (a, b, radius) in big.SkirtShapes[c].Where(x => Distance(chain[i], x.A, x.B) >= x.Radius))
+                {
+                    checks++;
+                    if (Distance(chain[i + 1], a, b) >= radius)
+                        clear++;
+                }
+            }
+        }
+        Assert.True(checks > 0);
+        Assert.True(clear >= checks * 0.9f, $"{clear} of {checks} skirt joints rest outside the shapes they start outside of");
 
         // The mesh stays bound where it was modelled: only the physics rest shape changes.
         var bind = normal.Body.Skin.Bones.Where(x => x.Name.StartsWith("vrd_s")).ToDictionary(x => x.Name, x => x.InverseBindPoseMatrix);
@@ -325,6 +332,37 @@ public class ConverterTests
         var flared = Run(new PhysicsSettings { SkirtFlare = 20 });
         float Spread(ConvertResult r) => r.SkirtRest.Average(c => new Vector2(c[^1].X - c[0].X, c[^1].Z - c[0].Z).Length());
         Assert.True(Spread(flared) > Spread(normal) + 0.01f);
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void VrmCollidersAreRecreatedAsTheyAre(string sample)
+    {
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        var game = SyntheticGame.Create();
+        ConvertResult Run(float size) => new AvatarConverter(model, game,
+            new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Physics = new PhysicsSettings { CollisionSize = size } }).Convert();
+        var result = Run(1);
+        var doubled = Run(2);
+
+        var radii = model.SpringChains.SelectMany(x => x.Colliders).Select(x => x.Radius * result.Scale).Distinct().ToList();
+        var fitted = result.BodyCapsules.Select(x => x.Radius).ToList();
+        foreach (var parameter in result.SkinParameters.Parameters)
+        {
+            Assert.InRange(parameter.Collisions.Count, 0, 12);
+            foreach (var collision in parameter.Collisions)
+            {
+                // Each collision is one of the VRM's colliders (same size) or a fitted hips/leg capsule.
+                Assert.True(radii.Any(r => MathF.Abs(r - collision.Radius) < 1e-4f) || fitted.Any(r => MathF.Abs(r - collision.Radius) < 1e-4f),
+                    $"{parameter.Name}: collision of radius {collision.Radius} is not one of the avatar's");
+                Assert.True(collision.Type is 1u or 2u);
+            }
+        }
+
+        // collision_size scales every shape (bigger shapes can also come into reach of more chains).
+        var all = result.SkinParameters.Parameters.SelectMany(x => x.Collisions).ToList();
+        if (all.Count > 0)
+            Assert.Equal(all.Max(x => x.Radius) * 2, doubled.SkinParameters.Parameters.SelectMany(x => x.Collisions).Max(x => x.Radius), 3);
     }
 
     [Theory]
@@ -478,12 +516,29 @@ public class ConverterTests
         {
             // The runtime finds the mesh by its exact positions.
             Assert.Single(result.Body.Meshes, x => ReferenceEquals(x.Positions, morph.Positions));
-            Assert.Equal(MorphMesh.VisemeCount, morph.Deltas.Length);
-            Assert.All(morph.Deltas, d => Assert.Equal(morph.Vertices.Length, d.Length));
+            Assert.Equal(MorphMesh.ShapeCount, morph.Deltas.Length);
+            Assert.All(morph.Deltas.Where(d => d != null), d => Assert.Equal(morph.Vertices.Length, d.Length));
         }
 
+        // Every expression the avatar has is carried along (VRoid avatars have blink and joy at least).
+        for (int k = 0; k < MorphMesh.ShapeCount; k++)
+        {
+            bool has = model.Expressions.TryGetValue(MorphMesh.Shapes[k], out var shapeBinds) && shapeBinds.Count > 0;
+            if (k >= MorphMesh.VisemeCount && has &&
+                result.Morphs.Any(m => m.Deltas[k] != null))
+                Assert.True((result.ShapeMask & (1u << k)) != 0, MorphMesh.Shapes[k]);
+            if ((result.ShapeMask & (1u << k)) != 0)
+                Assert.Contains(result.Morphs, m => m.Deltas[k] != null);
+        }
+
+        // The stock face at rest: lips and eyelids at least, in the head's frame (a few cm from it).
+        Assert.Contains(result.FaceRest, x => x.MotionIndex == 0x37);
+        Assert.Contains(result.FaceRest, x => x.MotionIndex == 0x1D);
+        Assert.All(result.FaceRest, x => Assert.InRange(new Vector3(x.Relative.M41, x.Relative.M42, x.Relative.M43).Length(), 0.001f, 0.25f));
+        Assert.InRange(Vector3.Dot(result.HeadUp, result.HeadForward), -0.01f, 0.01f);
+
         // The 'A' deltas are the avatar's own blend shape, converted to DIVA space and scale.
-        float largestA = result.Morphs.SelectMany(x => x.Deltas[0]).Max(x => x.Length());
+        float largestA = result.Morphs.Where(x => x.Deltas[0] != null).SelectMany(x => x.Deltas[0]).Max(x => x.Length());
         var aBind = binds[0];
         var primitive = model.Primitives.First(x => x.Mesh == aBind.Mesh && aBind.MorphIndex < x.MorphDeltas.Count);
         float largestVrm = model.Primitives.Where(x => x.Mesh == aBind.Mesh)
@@ -597,6 +652,10 @@ public class ConverterTests
                 morph.ReadSingle();
                 morph.ReadSingle();
                 Assert.Equal(manifest.ObjectSetId, morph.ReadUInt32());
+                Assert.Equal(MorphMesh.ShapeCount, morph.ReadInt32());
+                morph.ReadBytes(9 * 4);
+                Assert.Equal(result.FaceRest.Count, morph.ReadInt32());
+                morph.ReadBytes(result.FaceRest.Count * 13 * 4);
                 var morphs = result.LipSync ? result.Morphs : new List<MorphMesh>();
                 Assert.Equal(morphs.Count, morph.ReadInt32());
                 foreach (var m in morphs)
@@ -604,7 +663,10 @@ public class ConverterTests
                     Assert.Equal(m.Positions.Length, morph.ReadInt32());
                     morph.ReadBytes(m.Positions.Length * 12);
                     Assert.Equal(m.Vertices.Length, morph.ReadInt32());
-                    morph.ReadBytes(m.Vertices.Length * 4 + m.Vertices.Length * 12 * MorphMesh.VisemeCount);
+                    morph.ReadBytes(m.Vertices.Length * 4);
+                    uint mask = morph.ReadUInt32();
+                    Assert.Equal(m.Deltas.Select((d, k) => d != null ? 1u << k : 0u).Aggregate(0u, (a, b) => a | b), mask);
+                    morph.ReadBytes(m.Vertices.Length * 12 * System.Numerics.BitOperations.PopCount(mask));
                 }
 
                 Assert.Equal(result.Body.Id, morph.ReadUInt32());

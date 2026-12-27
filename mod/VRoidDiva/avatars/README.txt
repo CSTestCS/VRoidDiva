@@ -21,6 +21,10 @@ MyAvatar.vrm, containing any of these lines:
                               MIKU, RIN, LEN, LUKA, NERU, HAKU, KAITO, MEIKO, SAKINE, TETO
     lip_sync = 1.0            strength of the avatar's mouth blend shapes during songs
                               (0 or "off" disables lip sync, 0.5 = half, 2 = double)
+    expressions = 1.0         strength of the avatar's expression blend shapes (smile,
+                              angry, sad, surprised), following the game's own faces
+                              (0 or "off" disables them)
+    blink = 1.0               strength of blinking and closed eyes (0 or "off" disables it)
     texture_size = 2048       largest texture size (use 1024 to save memory)
 
   Physics (1 = default, 0.5 = half, 2 = double):
@@ -30,9 +34,10 @@ MyAvatar.vrm, containing any of these lines:
     hair_stiffness = 1
     other_weight = 1          other swinging parts: bust, ribbons, hoods...
     other_stiffness = 1
-    collision_size = 1        size of the hip and leg collisions skirts slide over
-                              (raise it if the skirt passes through the body; the
-                              skirt's resting shape is draped over them either way)
+    collision_size = 1        size of every physics collision. The model's own VRM
+                              colliders are recreated as they are; parts they leave
+                              uncovered (hips, legs under a skirt) get fitted ones.
+                              Raise it if a skirt passes through the body.
     skirt_flare = 0           degrees the skirt's resting shape is turned outward,
                               e.g. 15 for a fuller skirt
 

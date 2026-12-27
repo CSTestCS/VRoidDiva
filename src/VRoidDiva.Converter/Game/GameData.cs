@@ -509,25 +509,25 @@ public sealed class GameData : IDisposable
         log?.Invoke($"Reference skeleton: {Bones.Count(x => !x.Value.IsEx)} bones, {ExBlocks.Count} EX nodes " +
                     $"from {ReferenceObjects.Count} objects");
 
-        // The eye bones live in the face (head item), which the costume does not include. Only
-        // those are taken from it, so the avatar's eyes can follow the game's eye motion.
+        // The face (head item) is not part of the costume: its bones (eyes, eyelids, brows, lips)
+        // and EX nodes are added as reference only, without replacing any costume bone.
         if (HeadItem != null)
         {
-            for (int s = 0; s < ItemTable.GetInt($"{HeadItem}.objset.length"); s++)
+            foreach (string name in ObjectSetsOf(ItemTable, HeadItem))
             {
-                string name = ItemTable.Get($"{HeadItem}.objset.{s}");
-                var bytes = string.IsNullOrEmpty(name) || objsetNames.Contains(name, StringComparer.OrdinalIgnoreCase)
-                    ? null
-                    : ReadFile($"rom/objset/{name.ToLowerInvariant()}.farc");
-                if (bytes == null)
+                if (objsetNames.Contains(name, StringComparer.OrdinalIgnoreCase))
                     continue;
-                using var farc = OpenFarc(bytes);
-                foreach (string entry in farc.FileNames.Where(x => x.EndsWith("_obj.bin", StringComparison.OrdinalIgnoreCase)))
-                    AddEyeBones(BinaryFile.Load<ObjectSet>(new MemoryStream(ReadEntry(farc, entry))));
+                foreach (var set in LoadObjectSets(name))
+                    FaceBones.AddRange(AddMissingBones(set, null));
             }
         }
 
-        log?.Invoke($"Eye bones: {(EyeBones.Count > 0 ? string.Join(", ", EyeBones) : "none found in the face")}");
+        log?.Invoke($"Face bones: {FaceBones.Count} from the face object" +
+                    $" (eyes: {string.Join(", ", FaceBones.Where(x => x.Contains("eye", StringComparison.OrdinalIgnoreCase) && !x.Contains("lid") && !x.Contains("lash")).DefaultIfEmpty("none"))})");
+
+        LoadSkeleton(log);
+        BorrowMissingBones(log);
+
         foreach (var obj in StockObjects)
         {
             var mesh = obj.Meshes.FirstOrDefault();
@@ -562,28 +562,174 @@ public sealed class GameData : IDisposable
         }
     }
 
-    /// <summary>Eye bones taken from the face object (for the avatar's eye motion).</summary>
-    public List<string> EyeBones { get; } = new();
+    /// <summary>Bones taken from the face object (eyes, eyelids, brows, lips).</summary>
+    public List<string> FaceBones { get; } = new();
 
-    /// <summary>Adds only the eye bones of an object set's skins (the face).</summary>
-    public void AddEyeBones(ObjectSet objectSet)
+    /// <summary>Skeleton bones the costume does not skin, taken from other items: "bone (from object)".</summary>
+    public List<string> BorrowedBones { get; } = new();
+
+    /// <summary>Object bone names of the game's skeleton (rom/bone_data.bin): what a constraint can follow. Empty if unknown.</summary>
+    public HashSet<string> SkeletonBones { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The plain skeleton bones the retargeting needs (first choices of every humanoid bone).</summary>
+    public static readonly string[] RequiredSkeletonBones =
     {
-        foreach (var bone in objectSet.Objects.Where(x => x.Skin != null).SelectMany(x => x.Skin.Bones))
+        "kl_kosi_etc_wj", "kl_mune_b_wj", "kl_kubi", "j_kao_wj",
+        "kl_waki_l_wj", "j_kata_l_wj_cu", "j_ude_l_wj", "kl_te_l_wj", "j_momo_l_wj", "j_sune_l_wj", "kl_asi_l_wj_co", "kl_toe_l_wj",
+        "kl_waki_r_wj", "j_kata_r_wj_cu", "j_ude_r_wj", "kl_te_r_wj", "j_momo_r_wj", "j_sune_r_wj", "kl_asi_r_wj_co", "kl_toe_r_wj"
+    };
+
+    private static IEnumerable<string> ObjectSetsOf(TextTable table, string item)
+    {
+        for (int s = 0; s < table.GetInt($"{item}.objset.length"); s++)
         {
-            if (!bone.Name.StartsWith("kl_eye_", StringComparison.OrdinalIgnoreCase) || Bones.ContainsKey(bone.Name) ||
-                !Matrix4x4.Invert(bone.InverseBindPoseMatrix, out var bindPose))
-                continue;
-            Bones[bone.Name] = new ReferenceBone
-            {
-                Name = bone.Name,
-                Id = bone.Id,
-                IsEx = bone.IsEx,
-                InverseBindPose = bone.InverseBindPoseMatrix,
-                BindPose = bindPose,
-                ParentName = bone.Parent?.Name
-            };
-            EyeBones.Add(bone.Name);
+            string name = table.Get($"{item}.objset.{s}");
+            if (!string.IsNullOrEmpty(name))
+                yield return name;
         }
+    }
+
+    private IEnumerable<ObjectSet> LoadObjectSets(string name)
+    {
+        var bytes = ReadFile($"rom/objset/{name.ToLowerInvariant()}.farc");
+        if (bytes == null)
+            yield break;
+        var sets = new List<ObjectSet>();
+        try
+        {
+            using var farc = OpenFarc(bytes);
+            foreach (string entry in farc.FileNames.Where(x => x.EndsWith("_obj.bin", StringComparison.OrdinalIgnoreCase)))
+                sets.Add(BinaryFile.Load<ObjectSet>(new MemoryStream(ReadEntry(farc, entry))));
+        }
+        catch (Exception)
+        {
+            // An unreadable set is simply not used as a reference.
+        }
+
+        foreach (var set in sets)
+            yield return set;
+    }
+
+    /// <summary>
+    /// Adds the skin bones (and EX nodes) of a set that are not known yet, without replacing any.
+    /// With <paramref name="only"/>, only those bone names. Returns the names added.
+    /// </summary>
+    public List<string> AddMissingBones(ObjectSet objectSet, ICollection<string> only)
+    {
+        var added = new List<string>();
+        foreach (var obj in objectSet.Objects.Where(x => x.Skin != null))
+        {
+            if (only == null)
+            {
+                foreach (var block in obj.Skin.Blocks.OfType<NodeBlock>())
+                {
+                    if (block is ConstraintBlock or ExpressionBlock && !string.IsNullOrEmpty(block.Name))
+                        ExBlocks.TryAdd(block.Name, block);
+                }
+            }
+
+            foreach (var bone in obj.Skin.Bones)
+            {
+                if (Bones.ContainsKey(bone.Name) || (only != null && !only.Contains(bone.Name)) ||
+                    !Matrix4x4.Invert(bone.InverseBindPoseMatrix, out var bindPose))
+                    continue;
+                Bones[bone.Name] = new ReferenceBone
+                {
+                    Name = bone.Name,
+                    Id = bone.Id,
+                    IsEx = bone.IsEx,
+                    InverseBindPose = bone.InverseBindPoseMatrix,
+                    BindPose = bindPose,
+                    ParentName = bone.Parent?.Name
+                };
+                added.Add(bone.Name);
+            }
+        }
+
+        return added;
+    }
+
+    /// <summary>Reads the skeleton's bone names from rom/bone_data.bin (diagnostics and source checks).</summary>
+    private void LoadSkeleton(Action<string> log)
+    {
+        try
+        {
+            var bytes = ReadFile("rom/bone_data.bin");
+            if (bytes == null)
+                return;
+            var boneData = BinaryFile.Load<MikuMikuLibrary.Bones.BoneData>(new MemoryStream(bytes));
+            var skeleton = boneData.Skeletons.FirstOrDefault(x => x.Name.Equals("CMN", StringComparison.OrdinalIgnoreCase)) ??
+                           boneData.Skeletons.FirstOrDefault();
+            if (skeleton == null)
+                return;
+            foreach (string name in skeleton.ObjectBoneNames.Concat(skeleton.MotionBoneNames))
+                SkeletonBones.Add(name);
+            string[] probe = { "kl_eye_l", "kl_eye_l_wj", "n_eye_l_wj_ex", "j_momo_l_wj", "j_sune_l_wj", "kl_asi_l_wj_co" };
+            log?.Invoke($"Game skeleton {skeleton.Name}: {skeleton.ObjectBoneNames.Count} object bones; " +
+                        string.Join(", ", probe.Select(x => $"{x} {(SkeletonBones.Contains(x) ? "yes" : "no")}")));
+        }
+        catch (Exception e)
+        {
+            log?.Invoke($"rom/bone_data.bin could not be read ({e.Message}); bone names are not checked");
+        }
+    }
+
+    /// <summary>
+    /// A costume may not skin every skeleton bone (a long dress has no leg bones, for example); the
+    /// bind pose of a missing one is taken from the character's other items, then from Miku's
+    /// default costume. Without it the avatar's limb would not follow the motion at all.
+    /// </summary>
+    private void BorrowMissingBones(Action<string> log)
+    {
+        var missing = RequiredSkeletonBones.Where(x => !Bones.ContainsKey(x)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (missing.Count == 0)
+            return;
+        log?.Invoke($"The costume does not have {string.Join(", ", missing)}; looking in other items");
+
+        var tables = new List<(TextTable Table, string Label)> { (ItemTable, Character.Name) };
+        if (Character.Name != "MIKU")
+        {
+            try
+            {
+                var chritm = ReadFile("rom/chritm_prop.farc");
+                using var farc = OpenFarc(chritm);
+                string entry = farc.FileNames.FirstOrDefault(x => x.StartsWith("mikitm_tbl", StringComparison.OrdinalIgnoreCase));
+                if (entry != null)
+                    tables.Add((TextTable.Parse(ReadEntry(farc, entry)), "MIKU"));
+            }
+            catch (Exception)
+            {
+                // Miku's table is only a fallback.
+            }
+        }
+
+        var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int loaded = 0;
+        foreach (var (table, label) in tables)
+        {
+            for (int i = 0; i < table.GetInt("item.length") && missing.Count > 0 && loaded < 60; i++)
+            {
+                foreach (string name in ObjectSetsOf(table, $"item.{i}"))
+                {
+                    if (missing.Count == 0 || !tried.Add(name))
+                        continue;
+                    loaded++;
+                    foreach (var set in LoadObjectSets(name))
+                    {
+                        foreach (string bone in AddMissingBones(set, missing))
+                        {
+                            missing.Remove(bone);
+                            BorrowedBones.Add($"{bone} (from {name}, {label})");
+                        }
+                    }
+                }
+            }
+        }
+
+        if (BorrowedBones.Count > 0)
+            log?.Invoke($"  borrowed: {string.Join(", ", BorrowedBones)}");
+        if (missing.Count > 0)
+            log?.Invoke($"  still missing: {string.Join(", ", missing)}");
     }
 
     public void AddObjectSet(ObjectSet objectSet, string label)

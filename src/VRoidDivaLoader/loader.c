@@ -7,12 +7,17 @@
  * databases. Unchanged avatars are skipped, so later starts take well under a second.
  * While a conversion runs, a small "Converting VRoid avatars..." window is shown.
  *
- * Lip sync: the converter writes each avatar's own mouth blend shapes (A, I, U, E, O) to
- * morph\*.vdm. D3DInit() hooks ID3D11Device::CreateBuffer so the avatar's face vertex buffer is
- * recognised when the game loads it (by its exact vertex positions) and created as an updatable
- * buffer. OnFrame() reads the stock lip bones of every performer wearing an avatar (the game
- * animates them from the song's mouth data), picks the matching blend shapes and rewrites the
- * face vertices with them. The face is deformed only by the avatar's own blend shapes.
+ * Face: the converter writes each avatar's own blend shapes (mouth A I U E O, blink, expressions,
+ * look) and the stock face at rest to morph\*.vdm. D3DInit() hooks ID3D11Device::CreateBuffer so
+ * the avatar's face vertex buffer is recognised when the game loads it (by its exact vertex
+ * positions) and created as an updatable buffer. OnFrame() reads the stock face bones of every
+ * performer wearing an avatar (lips, eyelids, brows, eyes: the game animates them from the song's
+ * mouth, eye and expression data), turns them into the avatar's blend shape weights and rewrites
+ * the face vertices. The face is deformed only by the avatar's own blend shapes.
+ *
+ * Several performers wearing the same avatar share one vertex buffer, so each extra performer gets
+ * its own copy of it, and a hook on the game's sub-mesh draw (which records the draw for later)
+ * hands that performer's draws its copy, recognised by where the drawn face is.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -34,6 +39,7 @@
 #include <wchar.h>
 
 #include "morph.h"
+#include "hook.h"
 
 static HMODULE g_module;
 static wchar_t g_mod_dir[MAX_PATH];
@@ -256,13 +262,13 @@ static void load_morphs(void)
             }
             if (vrd_load(bytes, size, &g_avatars[g_avatar_count]) == 0)
             {
-                runtime_log("loaded %ls: item %d, %u meshes with mouth blend shapes, %u retargeted bones (EX table %u)",
+                runtime_log("loaded %ls: item %d, %u meshes with blend shapes (shapes 0x%x), %u stock face bones",
                             data.cFileName, g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count,
-                            g_avatars[g_avatar_count].bone_count, g_avatars[g_avatar_count].table_count);
+                            g_avatars[g_avatar_count].shape_mask, g_avatars[g_avatar_count].face_bone_count);
                 {
                     uint32_t m;
                     for (m = 0; m < g_avatars[g_avatar_count].mesh_count; m++)
-                        runtime_log("  mouth mesh %u: %u vertices, %u move", m, g_avatars[g_avatar_count].meshes[m].vertex_count,
+                        runtime_log("  face mesh %u: %u vertices, %u move", m, g_avatars[g_avatar_count].meshes[m].vertex_count,
                                     g_avatars[g_avatar_count].meshes[m].morph_count);
                 }
                 g_avatar_count++;
@@ -279,6 +285,9 @@ static void load_morphs(void)
 /* ------------------------------------------------------------------ morphed vertex buffers */
 
 #define MAX_MESHES_PER_BUFFER 16
+#define ROB_CHARA_COUNT 6
+#define DX_BUFFER_SIZE 0x38   /* the game's dx_buffer wrapper */
+#define DX_BUFFER_D3D 0x18    /* its ID3D11Buffer* */
 
 /* One face mesh inside a tracked buffer: the bytes it spans, unmorphed and morphed. */
 typedef struct tracked_mesh
@@ -289,6 +298,17 @@ typedef struct tracked_mesh
     uint8_t *scratch;
 } tracked_mesh;
 
+/* A copy of a face buffer for one extra performer wearing the same avatar. */
+typedef struct buffer_copy
+{
+    ID3D11Buffer *buffer;
+    int ready;
+    int fake_ready;
+    uint8_t fake[DX_BUFFER_SIZE]; /* stands in for the game's dx_buffer in this performer's draws */
+    void *p_dx;                   /* the game's p_dx_buffer: one pointer, to fake */
+    float applied[MAX_MESHES_PER_BUFFER][VRD_SHAPES];
+} buffer_copy;
+
 /*
  * A vertex buffer holding one or more of the avatars' face meshes. Default-usage buffers are
  * updated range by range; dynamic ones (written with Map) are rewritten whole from a copy.
@@ -296,20 +316,26 @@ typedef struct tracked_mesh
 typedef struct tracked_buffer
 {
     ID3D11Buffer *buffer;
+    D3D11_BUFFER_DESC desc;
     int dynamic;
     size_t size;
     uint8_t *full; /* dynamic only: the whole buffer as created */
     int mesh_count;
     tracked_mesh meshes[MAX_MESHES_PER_BUFFER];
-    float applied[MAX_MESHES_PER_BUFFER][VRD_VISEMES];
+    float applied[MAX_MESHES_PER_BUFFER][VRD_SHAPES];
     int updates;
     int filled; /* dynamic: the whole buffer has been written once */
+    int primary; /* performer whose face the buffer itself shows (-1: none) */
+    buffer_copy *copies[ROB_CHARA_COUNT];
+    int copy_active[ROB_CHARA_COUNT]; /* this frame */
 } tracked_buffer;
 
 static CRITICAL_SECTION g_lock;
 static tracked_buffer *g_buffers;
 static int g_buffer_count, g_buffer_capacity;
 static ID3D11DeviceContext *g_context;
+static ID3D11Device *g_device;
+static volatile LONG g_shared_active; /* copies in use this frame: the draw hook has work */
 
 typedef HRESULT(STDMETHODCALLTYPE *create_buffer_fn)(ID3D11Device *, const D3D11_BUFFER_DESC *,
                                                      const D3D11_SUBRESOURCE_DATA *, ID3D11Buffer **);
@@ -323,10 +349,18 @@ static void free_tracked(tracked_buffer *t)
         free(t->meshes[i].original);
         free(t->meshes[i].scratch);
     }
+    for (i = 0; i < ROB_CHARA_COUNT; i++)
+    {
+        if (!t->copies[i])
+            continue;
+        if (t->copies[i]->buffer)
+            ID3D11Buffer_Release(t->copies[i]->buffer);
+        /* The copy record itself is kept: the game's recorded draws may still point at its fake. */
+    }
     free(t->full);
 }
 
-static void track(ID3D11Buffer *buffer, const vrd_match *matches, int count, const void *initial, size_t size, int dynamic)
+static void track(ID3D11Buffer *buffer, const D3D11_BUFFER_DESC *desc, const vrd_match *matches, int count, const void *initial, size_t size, int dynamic)
 {
     tracked_buffer *t;
     int i;
@@ -347,6 +381,8 @@ static void track(ID3D11Buffer *buffer, const vrd_match *matches, int count, con
 
     t = &g_buffers[g_buffer_count];
     memset(t, 0, sizeof(*t));
+    t->desc = *desc;
+    t->primary = -1;
     t->dynamic = dynamic;
     t->size = size;
     if (dynamic && !(t->full = (uint8_t *)malloc(size)))
@@ -428,9 +464,17 @@ static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const 
     if (FAILED(result))
         return result;
 
-    track(*buffer, matches, count, initial->pSysMem, desc->ByteWidth, dynamic);
+    {
+        D3D11_BUFFER_DESC used = *desc;
+        if (!dynamic)
+        {
+            used.Usage = D3D11_USAGE_DEFAULT;
+            used.CPUAccessFlags = 0;
+        }
+        track(*buffer, &used, matches, count, initial->pSysMem, desc->ByteWidth, dynamic);
+    }
     for (i = 0; i < count; i++)
-        runtime_log("mouth mesh %d of item %d found in a %s vertex buffer (%u bytes, offset %u, %u vertices, stride %u)",
+        runtime_log("face mesh %d of item %d found in a %s vertex buffer (%u bytes, offset %u, %u vertices, stride %u)",
                     mesh_index(&matches[i]), matches[i].avatar->item_number,
                     dynamic ? "dynamic" : desc->Usage == D3D11_USAGE_IMMUTABLE ? "immutable" : "default",
                     desc->ByteWidth, (unsigned)matches[i].first, matches[i].mesh->vertex_count, (unsigned)matches[i].stride);
@@ -442,7 +486,6 @@ static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const 
 #define GAME_IMAGE_BASE 0x140000000ull
 #define ROB_CHARA_ARRAY 0x14175D750ull
 #define ROB_CHARA_SIZE 0x8118
-#define ROB_CHARA_COUNT 6
 #define ROB_CHARA_INDEX 0x10
 #define ROB_BONE_DATA 0x28
 #define ROB_ITEM_COS 0x40 /* rob_chara_item_cos_data.cos.arr[25]: item numbers worn */
@@ -714,110 +757,242 @@ static void update_bodies(void)
     }
 }
 
-static int performer_mouth(int index, const vrd_avatar *avatar, float *gap, float *width)
+/* ------------------------------------------------------------------ faces, per performer */
+
+typedef struct performer
 {
-    uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)index * ROB_CHARA_SIZE;
+    vrd_avatar *avatar; /* the avatar this performer wears, or NULL */
+    vrd_face face;
+    float lips[3];      /* lip centre, to recognise this performer's face draws */
+    int have_lips;
+    float log_time;
+    int log_count;
+} performer;
+
+static performer g_performers[ROB_CHARA_COUNT];
+
+/* The avatar a performer wears (NULL if none) and whether the performer is on stage. */
+static vrd_avatar *worn_avatar(uintptr_t rob, int index, int log)
+{
     int32_t chara, items[ROB_ITEM_COS_COUNT];
     uint8_t flags;
-    void *bone_data;
-    float upper[3], lower[3], left[3], right[3];
-    int i, wears = 0;
+    int a, k;
 
-    if (!read_memory(rob + ROB_CHARA_INDEX, &chara, 4) || chara != avatar->chara_index ||
-        !read_memory(rob + ROB_DATA_FLAGS, &flags, 1) || !(flags & 1) ||
-        !read_memory(rob + ROB_BONE_DATA, &bone_data, sizeof(bone_data)) || !bone_data ||
+    if (!read_memory(rob + ROB_CHARA_INDEX, &chara, 4) || !read_memory(rob + ROB_DATA_FLAGS, &flags, 1) || !(flags & 1) ||
         !read_memory(rob + ROB_ITEM_COS, items, sizeof(items)))
-        return 0;
-
-    for (i = 0; i < ROB_ITEM_COS_COUNT; i++)
-        wears |= items[i] == avatar->item_number;
-    if (!wears)
-        return 0;
-
-    if (!avatar->on_stage)
-    {
-        char list[256];
-        size_t used = 0;
-        for (i = 0; i < ROB_ITEM_COS_COUNT && used < sizeof(list) - 1; i++)
-        {
-            if (items[i] > 0)
-                used += (size_t)_snprintf(list + used, sizeof(list) - used, " %d:%d", i, items[i]);
-        }
-        list[sizeof(list) - 1] = 0;
-        runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, avatar->item_number, list);
-        log_equipment(rob, (uint16_t)avatar->object_set_id);
-    }
-
-    if (!bone_position((void *)rob, BONE_TL_KUTI_U_WJ, upper) || !bone_position((void *)rob, BONE_TL_KUTI_D_WJ, lower) ||
-        !bone_position((void *)rob, BONE_TL_KUTI_L_WJ, left) || !bone_position((void *)rob, BONE_TL_KUTI_R_WJ, right))
-        return 0;
-
-    *gap = distance3(upper, lower);
-    *width = distance3(left, right);
-    return 1;
-}
-
-static float g_mouth_log_time;
-static int g_mouth_log_count;
-
-static void update_mouths(float dt)
-{
-    int a, i, k;
+        return NULL;
     for (a = 0; a < g_avatar_count; a++)
     {
-        vrd_avatar *avatar = &g_avatars[a];
-        float gap, width;
-        int found = 0;
-
-        for (i = 0; i < ROB_CHARA_COUNT && !found; i++)
+        if (g_avatars[a].chara_index != chara)
+            continue;
+        for (k = 0; k < ROB_ITEM_COS_COUNT; k++)
         {
-            if (performer_mouth(i, avatar, &gap, &width))
+            if (items[k] == g_avatars[a].item_number)
             {
-                vrd_mouth_update(avatar, gap, width, avatar->target);
-                found = 1;
-            }
-        }
-
-        if (!found)
-        {
-            /* Off stage: relax the mouth and recalibrate for the next song. */
-            avatar->mouth.initialized = 0;
-            for (k = 0; k < VRD_VISEMES; k++)
-                avatar->target[k] = 0;
-        }
-        if (found && !avatar->on_stage)
-        {
-            runtime_log("item %d is on stage, lip sync running (%d vertex buffers tracked)", avatar->item_number, g_buffer_count);
-            g_mouth_log_time = 0;
-            g_mouth_log_count = 0;
-        }
-        avatar->on_stage = found;
-        vrd_smooth(avatar->weights, avatar->target, dt);
-
-        /* The first 15 seconds on stage: what the lip bones do and which shapes that gives. */
-        if (found && g_mouth_log_count < 15)
-        {
-            g_mouth_log_time += dt;
-            if (g_mouth_log_time >= 1.0f)
-            {
-                g_mouth_log_time = 0;
-                g_mouth_log_count++;
-                runtime_log("  mouth: lip gap %.4f (closed %.4f, widest %.4f), width %.4f -> A %.2f I %.2f U %.2f E %.2f O %.2f",
-                            gap, avatar->mouth.gap_min, avatar->mouth.gap_min + avatar->mouth.open_max, width,
-                            avatar->weights[0], avatar->weights[1], avatar->weights[2], avatar->weights[3], avatar->weights[4]);
+                if (log)
+                {
+                    char list[256];
+                    size_t used = 0;
+                    int i;
+                    for (i = 0; i < ROB_ITEM_COS_COUNT && used < sizeof(list) - 1; i++)
+                    {
+                        if (items[i] > 0)
+                            used += (size_t)_snprintf(list + used, sizeof(list) - used, " %d:%d", i, items[i]);
+                    }
+                    list[sizeof(list) - 1] = 0;
+                    runtime_log("performer %d wears item %d; costume slots (sub_id:item):%s", index, g_avatars[a].item_number, list);
+                    log_equipment(rob, (uint16_t)g_avatars[a].object_set_id);
+                }
+                return &g_avatars[a];
             }
         }
     }
+    return NULL;
+}
+
+static int bone_matrix(void *rob, int bone, float out[16])
+{
+    const float *m = g_get_bone_mat(rob, bone);
+    return m && read_memory((uintptr_t)m, out, 16 * sizeof(float));
+}
+
+/* Per frame: every performer's face from the game's face bones. */
+static void update_faces(float dt)
+{
+    int i, k;
+    for (i = 0; i < ROB_CHARA_COUNT; i++)
+    {
+        performer *p = &g_performers[i];
+        uintptr_t rob = game_address(ROB_CHARA_ARRAY) + (uintptr_t)i * ROB_CHARA_SIZE;
+        vrd_avatar *avatar = worn_avatar(rob, i, 0);
+        vrd_pose pose;
+
+        if (avatar != p->avatar)
+        {
+            if (avatar)
+            {
+                worn_avatar(rob, i, 1);
+                runtime_log("performer %d is on stage with item %d: face running", i, avatar->item_number);
+            }
+            memset(&p->face, 0, sizeof(p->face));
+            p->avatar = avatar;
+            p->log_time = 0;
+            p->log_count = 0;
+        }
+        p->have_lips = 0;
+        if (!avatar)
+            continue;
+
+        memset(&pose, 0, sizeof(pose));
+        pose.have_head = bone_matrix((void *)rob, VRD_BONE_HEAD, pose.head);
+        for (k = 0; k < (int)avatar->face_bone_count; k++)
+            pose.have[k] = bone_matrix((void *)rob, (int)avatar->face_bones[k].index, pose.bones[k]);
+        vrd_face_update(&p->face, avatar, &pose, dt);
+
+        {
+            float upper[3], lower[3];
+            if (bone_position((void *)rob, VRD_BONE_KUTI_U, upper) && bone_position((void *)rob, VRD_BONE_KUTI_D, lower))
+            {
+                for (k = 0; k < 3; k++)
+                    p->lips[k] = (upper[k] + lower[k]) * 0.5f;
+                p->have_lips = 1;
+            }
+        }
+
+        /* The first 15 seconds on stage: what the face bones do and which shapes that gives. */
+        if (p->log_count < 15)
+        {
+            p->log_time += dt;
+            if (p->log_time >= 1.0f)
+            {
+                const float *g = p->face.signal, *w = p->face.weights;
+                p->log_time = 0;
+                p->log_count++;
+                runtime_log("  performer %d face: lips gap %.4f width %.4f; lids %.2f/%.2f rad, %.4f/%.4f m, rims %.4f/%.4f; "
+                            "corners %+.4f; brows %+.4f; gaze %+.2f/%+.2f rad -> A %.2f I %.2f U %.2f E %.2f O %.2f "
+                            "blink %.2f L %.2f R %.2f happy %.2f angry %.2f sad %.2f relaxed %.2f surprised %.2f",
+                            i, g[VRD_SIG_GAP], g[VRD_SIG_WIDTH], g[VRD_SIG_LID_ANGLE_L], g[VRD_SIG_LID_ANGLE_R],
+                            g[VRD_SIG_LID_MOVE_L], g[VRD_SIG_LID_MOVE_R], g[VRD_SIG_RIM_L], g[VRD_SIG_RIM_R],
+                            g[VRD_SIG_SMILE] - g[VRD_SIG_FROWN], g[VRD_SIG_BROW_UP] - g[VRD_SIG_BROW_DOWN],
+                            g[VRD_SIG_YAW], g[VRD_SIG_PITCH], w[VRD_A], w[VRD_I], w[VRD_U], w[VRD_E], w[VRD_O],
+                            w[VRD_BLINK], w[VRD_BLINK_L], w[VRD_BLINK_R], w[VRD_HAPPY], w[VRD_ANGRY], w[VRD_SAD],
+                            w[VRD_RELAXED], w[VRD_SURPRISED]);
+            }
+        }
+    }
+}
+
+/* The first performer wearing the avatar shows on the buffer itself; -1 if nobody wears it. */
+static int primary_performer(const vrd_avatar *avatar)
+{
+    int i;
+    for (i = 0; i < ROB_CHARA_COUNT; i++)
+    {
+        if (g_performers[i].avatar == avatar)
+            return i;
+    }
+    return -1;
+}
+
+static const float g_no_weights[VRD_SHAPES];
+
+static const float *weights_for(int performer_index)
+{
+    return performer_index >= 0 ? g_performers[performer_index].face.weights : g_no_weights;
+}
+
+static int weights_changed(const float *a, const float *b)
+{
+    int k;
+    for (k = 0; k < VRD_SHAPES; k++)
+    {
+        if (fabsf(a[k] - b[k]) >= 0.002f)
+            return 1;
+    }
+    return 0;
+}
+
+/* Writes one performer's face into a default-usage buffer, mesh range by mesh range. */
+static void write_ranges(tracked_buffer *t, ID3D11Buffer *target, const float *weights)
+{
+    int i;
+    for (i = 0; i < t->mesh_count; i++)
+    {
+        tracked_mesh *m = &t->meshes[i];
+        D3D11_BOX box;
+        vrd_apply(&m->match, m->original, m->scratch, weights);
+        box.left = (UINT)m->begin;
+        box.right = (UINT)m->end;
+        box.top = 0;
+        box.bottom = 1;
+        box.front = 0;
+        box.back = 1;
+        ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)target, 0, &box, m->scratch, 0, 0);
+    }
+}
+
+/* Keeps an extra performer's copy of the buffer up to date. Returns 1 if it can be drawn. */
+static int update_copy(tracked_buffer *t, int index)
+{
+    buffer_copy *c = t->copies[index];
+    const float *weights = weights_for(index);
+    int i;
+
+    if (!c)
+    {
+        c = (buffer_copy *)calloc(1, sizeof(buffer_copy));
+        if (!c)
+            return 0;
+        t->copies[index] = c;
+    }
+    if (!c->buffer)
+    {
+        D3D11_BUFFER_DESC desc = t->desc;
+        D3D11_SUBRESOURCE_DATA data;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        data.pSysMem = t->full;
+        data.SysMemPitch = 0;
+        data.SysMemSlicePitch = 0;
+        /* The device's own CreateBuffer (not the hook, which would track the copy as a new face). */
+        if (!g_device || FAILED(g_create_buffer(g_device, &desc, t->full ? &data : NULL, &c->buffer)) || !c->buffer)
+        {
+            c->buffer = NULL;
+            return 0;
+        }
+        if (!t->full)
+            ID3D11DeviceContext_CopyResource(g_context, (ID3D11Resource *)c->buffer, (ID3D11Resource *)t->buffer);
+        c->ready = 0;
+        runtime_log("performer %d gets its own copy of a face buffer (%u KB): several performers wear the same avatar",
+                    index, (unsigned)(t->size / 1024));
+    }
+
+    {
+        int changed = !c->ready;
+        for (i = 0; i < t->mesh_count && !changed; i++)
+            changed = weights_changed(weights, c->applied[i]);
+        if (changed)
+        {
+            write_ranges(t, c->buffer, weights);
+            for (i = 0; i < t->mesh_count; i++)
+                memcpy(c->applied[i], weights, sizeof(c->applied[i]));
+            c->ready = 1;
+        }
+    }
+    return 1;
 }
 
 static void update_buffers(void)
 {
-    int b, i, k;
+    int b, i;
+    LONG shared = 0;
 
     EnterCriticalSection(&g_lock);
     for (b = 0; b < g_buffer_count; b++)
     {
         tracked_buffer *t = &g_buffers[b];
+        const vrd_avatar *avatar = t->meshes[0].match.avatar;
+        const float *weights;
         int changed = 0;
         ULONG references;
 
@@ -833,21 +1008,30 @@ static void update_buffers(void)
             continue;
         }
 
-        for (i = 0; i < t->mesh_count; i++)
+        t->primary = primary_performer(avatar);
+        weights = weights_for(t->primary);
+
+        /* Extra performers wearing the same avatar draw from their own copies. */
+        for (i = 0; i < ROB_CHARA_COUNT; i++)
         {
-            const float *weights = t->meshes[i].match.avatar->weights;
-            for (k = 0; k < VRD_VISEMES; k++)
+            t->copy_active[i] = 0;
+            if (i == t->primary || g_performers[i].avatar != avatar || !g_performers[i].have_lips)
+                continue;
+            if (update_copy(t, i))
             {
-                if (fabsf(weights[k] - t->applied[i][k]) >= 0.002f)
-                    changed = 1;
+                t->copy_active[i] = 1;
+                shared++;
             }
         }
+
+        for (i = 0; i < t->mesh_count; i++)
+            changed |= weights_changed(weights, t->applied[i]);
         if (!changed)
             continue;
 
         if (t->dynamic)
         {
-            /* Whole buffer once (discard), then only the mouth vertices (no-overwrite): the buffer
+            /* Whole buffer once (discard), then only the face vertices (no-overwrite): the buffer
              * can hold the whole body, and rewriting all of it every frame is slow. */
             D3D11_MAPPED_SUBRESOURCE mapped;
             int whole = !t->filled;
@@ -863,41 +1047,175 @@ static void update_buffers(void)
             for (i = 0; i < t->mesh_count; i++)
             {
                 tracked_mesh *m = &t->meshes[i];
-                vrd_apply(&m->match, m->original, (uint8_t *)mapped.pData + m->begin, m->match.avatar->weights);
+                vrd_apply(&m->match, m->original, (uint8_t *)mapped.pData + m->begin, weights);
             }
             ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)t->buffer, 0);
             if (whole && t->updates == 0)
                 t->filled = 1;
         }
         else
-        {
-            for (i = 0; i < t->mesh_count; i++)
-            {
-                tracked_mesh *m = &t->meshes[i];
-                D3D11_BOX box;
-                vrd_apply(&m->match, m->original, m->scratch, m->match.avatar->weights);
-                box.left = (UINT)m->begin;
-                box.right = (UINT)m->end;
-                box.top = 0;
-                box.bottom = 1;
-                box.front = 0;
-                box.back = 1;
-                ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)t->buffer, 0, &box, m->scratch, 0, 0);
-            }
-        }
+            write_ranges(t, t->buffer, weights);
 
         for (i = 0; i < t->mesh_count; i++)
-            memcpy(t->applied[i], t->meshes[i].match.avatar->weights, sizeof(t->applied[i]));
+            memcpy(t->applied[i], weights, sizeof(t->applied[i]));
         if (t->updates++ == 0)
         {
             size_t bytes = 0;
             for (i = 0; i < t->mesh_count; i++)
                 bytes += t->meshes[i].end - t->meshes[i].begin;
-            runtime_log("mouth shapes applied to a %s vertex buffer of %u KB with %d mouth mesh(es); %u KB updated per change",
+            runtime_log("face shapes applied to a %s vertex buffer of %u KB with %d face mesh(es); %u KB updated per change",
                         t->dynamic ? "dynamic" : "default", (unsigned)(t->size / 1024), t->mesh_count, (unsigned)(bytes / 1024));
         }
     }
     LeaveCriticalSection(&g_lock);
+    InterlockedExchange(&g_shared_active, shared);
+}
+
+/* ------------------------------------------------------------------ per-performer draws */
+
+/*
+ * mdl::draw_sub_mesh (Mega Mix+ 1.03): records one sub-mesh draw. Its second argument is the
+ * game's ObjSubMeshArgs: mat_count at 0x20, the skinning matrices at 0x28 and the vertex buffer
+ * (p_dx_buffer*, a pointer to the game's dx_buffer) at 0x30.
+ */
+#define FN_DRAW_SUB_MESH 0x14045BDE0ull
+#define ARGS_MAT_COUNT 0x20
+#define ARGS_MATS 0x28
+#define ARGS_VERTEX_BUFFER 0x30
+
+typedef void(__fastcall *draw_sub_mesh_fn)(void *context, uint8_t *args, void *mat, void *func, int64_t a5, void *cam);
+static draw_sub_mesh_fn g_draw_sub_mesh;
+static int g_draw_logged[ROB_CHARA_COUNT];
+
+/* Nearest performer wearing the avatar to a point; *margin: how much farther the next one is. */
+static int nearest_performer(const vrd_avatar *avatar, const float where[3], float *best_out, float *margin)
+{
+    float best = 1e30f, second = 1e30f;
+    int i, found = -1;
+    for (i = 0; i < ROB_CHARA_COUNT; i++)
+    {
+        float d;
+        if (g_performers[i].avatar != avatar || !g_performers[i].have_lips)
+            continue;
+        d = distance3(where, g_performers[i].lips);
+        if (d < best)
+        {
+            second = best;
+            best = d;
+            found = i;
+        }
+        else if (d < second)
+            second = d;
+    }
+    *best_out = best;
+    *margin = second - best;
+    return found;
+}
+
+/*
+ * Which performer a face draw belongs to: where the skinning puts the face, against each
+ * performer's lips. The skinning matrices may be in world space or relative to the object matrix,
+ * so both readings are tried and the closer one is taken.
+ */
+static int draw_performer(const tracked_buffer *t, const uint8_t *args, const float *object)
+{
+    const float *mats = *(const float *const *)(args + ARGS_MATS);
+    int32_t mat_count = *(const int32_t *)(args + ARGS_MAT_COUNT);
+    const vrd_avatar *avatar = t->meshes[0].match.avatar;
+    float skinned[3], placed[3], best, margin, best2 = 1e30f, margin2 = 0;
+    int who, who2 = -1;
+
+    if (!mats || mat_count <= 0)
+        return -1;
+    vrd_transform_point(mats, t->meshes[0].match.mesh->anchor, skinned);
+    who = nearest_performer(avatar, skinned, &best, &margin);
+    if (object)
+    {
+        vrd_transform_point(object, skinned, placed);
+        who2 = nearest_performer(avatar, placed, &best2, &margin2);
+    }
+    if (who2 >= 0 && best2 < best)
+    {
+        who = who2;
+        best = best2;
+        margin = margin2;
+    }
+    if (who < 0 || best > 0.35f || margin < 0.08f)
+        return -1;
+    return who;
+}
+
+static void __fastcall hook_draw_sub_mesh(void *context, uint8_t *args, void *mat, void *func, int64_t a5, void *cam)
+{
+    void **field = NULL, *saved = NULL;
+
+    if (g_shared_active && args)
+    {
+        void *p_dx = *(void **)(args + ARGS_VERTEX_BUFFER);
+        uint8_t *dx = p_dx ? *(uint8_t **)p_dx : NULL;
+        if (dx)
+        {
+            ID3D11Buffer *buffer = *(ID3D11Buffer **)(dx + DX_BUFFER_D3D);
+            int b;
+            EnterCriticalSection(&g_lock);
+            for (b = 0; b < g_buffer_count; b++)
+            {
+                tracked_buffer *t = &g_buffers[b];
+                int who;
+                buffer_copy *c;
+                if (t->buffer != buffer)
+                    continue;
+                who = draw_performer(t, args, (const float *)mat);
+                if (who >= 0 && who != t->primary && t->copy_active[who] && (c = t->copies[who]) != NULL && c->ready)
+                {
+                    if (!c->fake_ready)
+                    {
+                        memcpy(c->fake, dx, DX_BUFFER_SIZE);
+                        *(int32_t *)c->fake = 0x3FFFFFFF;          /* never released by the game */
+                        *(void **)(c->fake + 0x08) = NULL;          /* not in a free list */
+                        *(ID3D11Buffer **)(c->fake + DX_BUFFER_D3D) = c->buffer;
+                        c->p_dx = c->fake;
+                        c->fake_ready = 1;
+                    }
+                    field = (void **)(args + ARGS_VERTEX_BUFFER);
+                    saved = *field;
+                    *field = &c->p_dx;
+                    if (!g_draw_logged[who])
+                    {
+                        g_draw_logged[who] = 1;
+                        runtime_log("performer %d's face is drawn from its own copy", who);
+                    }
+                }
+                break;
+            }
+            LeaveCriticalSection(&g_lock);
+        }
+    }
+
+    g_draw_sub_mesh(context, args, mat, func, a5, cam);
+    if (field)
+        *field = saved;
+}
+
+static void install_draw_hook(void)
+{
+    void *target = (void *)game_address(FN_DRAW_SUB_MESH);
+    MEMORY_BASIC_INFORMATION info;
+    char why[160];
+
+    if (!VirtualQuery(target, &info, sizeof(info)) ||
+        !(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+    {
+        runtime_log("per-performer faces off: the draw function is not where this game version has it");
+        return;
+    }
+    if (vrd_hook_install(target, (void *)hook_draw_sub_mesh, (void **)&g_draw_sub_mesh, why, sizeof(why)) != 0)
+    {
+        g_draw_sub_mesh = NULL;
+        runtime_log("per-performer faces off (%s): performers wearing the same avatar share one face", why);
+        return;
+    }
+    runtime_log("per-performer faces ready (draw hook installed)");
 }
 
 /* ------------------------------------------------------------------ crash report */
@@ -996,6 +1314,8 @@ __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *dev
 
     g_context = context;
     ID3D11DeviceContext_AddRef(context);
+    g_device = device;
+    ID3D11Device_AddRef(device);
 
     /* ID3D11Device::CreateBuffer is the fourth vtable entry (after IUnknown). */
     vtable = *(void ***)device;
@@ -1005,7 +1325,9 @@ __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *dev
     vtable[3] = (void *)hook_create_buffer;
     VirtualProtect(&vtable[3], sizeof(void *), protect, &protect);
 
-    runtime_log("lip sync ready for %d avatar(s)", g_avatar_count);
+    runtime_log("faces ready for %d avatar(s)", g_avatar_count);
+    if (check_game())
+        install_draw_hook();
 }
 
 __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
@@ -1041,7 +1363,7 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
         double work;
 
         update_bodies();
-        update_mouths(dt);
+        update_faces(dt);
         if (g_buffer_count > 0)
             update_buffers();
 
@@ -1078,6 +1400,6 @@ __declspec(dllexport) void Init(void)
 
     run_converter();
     load_morphs();
-    runtime_log("Init done (build %s): %d avatar(s) with lip sync data", VRD_BUILD_ID, g_avatar_count);
+    runtime_log("Init done (build %s): %d avatar(s) with face data", VRD_BUILD_ID, g_avatar_count);
     AddVectoredExceptionHandler(0, crash_handler);
 }

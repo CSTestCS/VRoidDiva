@@ -107,6 +107,9 @@ public sealed class VrmModel
 
     public List<SpringChain> SpringChains { get; } = new();
 
+    /// <summary>The avatar's eyes look around with blend shapes (lookAt type "expression"/"BlendShape") rather than eye bones.</summary>
+    public bool LooksWithExpressions { get; private set; }
+
     public bool IsVrm0 => SpecVersion.StartsWith("0", StringComparison.Ordinal);
 
     public int Human(string name) => HumanBones.TryGetValue(name, out int node) ? node : -1;
@@ -122,11 +125,13 @@ public sealed class VrmModel
         {
             model.SpecVersion = vrm1["specVersion"]?.GetValue<string>() ?? "1.0";
             model.Title = vrm1["meta"]?["name"]?.GetValue<string>();
+            model.LooksWithExpressions = string.Equals(vrm1["lookAt"]?["type"]?.GetValue<string>(), "expression", StringComparison.OrdinalIgnoreCase);
         }
         else if (extensions?["VRM"] is JsonObject vrm0)
         {
             model.SpecVersion = vrm0["specVersion"]?.GetValue<string>() ?? "0.0";
             model.Title = vrm0["meta"]?["title"]?.GetValue<string>();
+            model.LooksWithExpressions = string.Equals(vrm0["firstPerson"]?["lookAtTypeName"]?.GetValue<string>(), "BlendShape", StringComparison.OrdinalIgnoreCase);
         }
         else
         {

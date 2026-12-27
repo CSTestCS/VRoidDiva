@@ -12,7 +12,7 @@ mkdir -p "$out/converter" "$out/avatars" "$root/release"
 build_id="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo local)-$(date -u +%Y%m%d%H%M)"
 
 x86_64-w64-mingw32-gcc -O2 -Wall -shared -static -s -DVRD_BUILD_ID="\"$build_id\"" \
-    -o "$out/VRoidDiva.dll" "$root/src/VRoidDivaLoader/loader.c" "$root/src/VRoidDivaLoader/morph.c" -luser32 -lgdi32
+    -o "$out/VRoidDiva.dll" "$root/src/VRoidDivaLoader/loader.c" "$root/src/VRoidDivaLoader/morph.c" "$root/src/VRoidDivaLoader/hook.c" -luser32 -lgdi32
 
 dotnet publish "$root/src/VRoidDiva.Converter" -c Release -r win-x64 --self-contained \
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \

@@ -78,7 +78,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 15; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts
+    public const int ManifestVersion = 16; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -236,15 +236,17 @@ public static class ModOutput
     public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
 
     public const uint MorphMagic = 0x4D445256; // "VRDM"
-    public const int MorphVersion = 3;
+    public const int MorphVersion = 4;
 
     /// <summary>
     /// Writes the blend shape file VRoidDiva.dll reads (little endian):
-    /// "VRDM", version, item number, chara index, rest lip gap, rest lip width, object set ID, mesh count, then per
-    /// mesh: vertex count, positions (float3 × count), morphed vertex count, morphed vertex indices,
-    /// and float3 deltas for A, I, U, E, O (each × morphed count); then (version 3) the body object ID,
-    /// the EX matrix table size, the retargeted bone count and per bone: table entry, parent entry,
-    /// source entry and position in the parent's frame (float3).
+    /// "VRDM", version 4, item number, chara index, rest lip gap, rest lip width, object set ID,
+    /// shape count, world up, forward and left in the head bone's frame (3 × float3), then the stock face at rest:
+    /// bone count and per bone its game bone index and its matrix in the head's frame (12 floats:
+    /// three axis rows and the position row); then mesh count and per mesh: vertex count, positions
+    /// (float3 × count), morphed vertex count, morphed vertex indices, a bit mask of the shapes it
+    /// has and, per shape present (in MorphMesh.Shapes order), float3 deltas × morphed count; then
+    /// the body object ID, the EX matrix table size and 0 (retargeted bones, no longer used).
     /// </summary>
     public static void WriteMorphs(string path, AvatarManifest manifest, ConvertResult result)
     {
@@ -257,9 +259,25 @@ public static class ModOutput
         writer.Write(result.MouthRestGap);
         writer.Write(result.MouthRestWidth);
         writer.Write(manifest.ObjectSetId);
+        writer.Write(MorphMesh.ShapeCount);
+        foreach (var v in new[] { result.HeadUp, result.HeadForward, result.HeadLeft })
+        {
+            writer.Write(v.X);
+            writer.Write(v.Y);
+            writer.Write(v.Z);
+        }
+
+        writer.Write(result.FaceRest.Count);
+        foreach (var bone in result.FaceRest)
+        {
+            var m = bone.Relative;
+            writer.Write(bone.MotionIndex);
+            foreach (float f in new[] { m.M11, m.M12, m.M13, m.M21, m.M22, m.M23, m.M31, m.M32, m.M33, m.M41, m.M42, m.M43 })
+                writer.Write(f);
+        }
+
         var morphs = result.LipSync ? result.Morphs : new List<MorphMesh>();
         writer.Write(morphs.Count);
-
         foreach (var morph in morphs)
         {
             writer.Write(morph.Positions.Length);
@@ -274,8 +292,18 @@ public static class ModOutput
             foreach (int v in morph.Vertices)
                 writer.Write(v);
 
-            for (int k = 0; k < MorphMesh.VisemeCount; k++)
+            uint mask = 0;
+            for (int k = 0; k < MorphMesh.ShapeCount; k++)
             {
+                if (morph.Deltas[k] != null)
+                    mask |= 1u << k;
+            }
+            writer.Write(mask);
+
+            for (int k = 0; k < MorphMesh.ShapeCount; k++)
+            {
+                if (morph.Deltas[k] == null)
+                    continue;
                 foreach (var d in morph.Deltas[k])
                 {
                     writer.Write(d.X);
@@ -285,8 +313,6 @@ public static class ModOutput
             }
         }
 
-        // Version 3 tail: body object ID, EX table size, and a bone count the DLL still reads
-        // (always 0: the game evaluates the constraint bones itself).
         writer.Write(result.Body.Id);
         writer.Write(result.ExTableCount);
         writer.Write(0);
