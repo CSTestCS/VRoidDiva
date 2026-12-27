@@ -47,6 +47,12 @@ public sealed class ConvertOptions
     /// <summary>Pictures picked from the avatar's texture folders, by image index (replacing the model's own).</summary>
     public Dictionary<int, TextureChoice> TextureChoices = new();
 
+    /// <summary>
+    /// Most physics nodes one avatar may have. Avatars with up to 207 work in the game; one with
+    /// 269 had hair and skirts stretching to the floor, a missing model and crashes.
+    /// </summary>
+    public int MaxPhysicsNodes = 200;
+
 }
 
 public sealed class PhysicsSettings
@@ -643,11 +649,46 @@ public sealed class AvatarConverter
 
     private enum ChainType { Hair, Skirt, Other, Bust }
 
+
+    /// <summary>The longest a chain may be so that all chains together have at most mOptions.MaxPhysicsNodes nodes.</summary>
+    private int PhysicsNodeCap(HashSet<int> humanoid)
+    {
+        var counts = new List<int>();
+        var used = new HashSet<int>(humanoid);
+        foreach (var chain in mModel.SpringChains)
+        {
+            int count = 0;
+            foreach (var joint in chain.Joints)
+            {
+                if (!used.Add(joint.Node))
+                    break;
+                count++;
+            }
+            if (count > 0)
+                counts.Add(count);
+        }
+
+        int total = counts.Sum();
+        if (total <= mOptions.MaxPhysicsNodes)
+            return int.MaxValue;
+        int cap = counts.Max();
+        while (cap > 1 && counts.Sum(c => Math.Min(c, cap)) > mOptions.MaxPhysicsNodes)
+            cap--;
+        mLog($"Physics: {total} physics nodes is more than the game handles ({mOptions.MaxPhysicsNodes}); " +
+             $"chains longer than {cap} nodes are shortened ({counts.Sum(c => Math.Min(c, cap))} nodes kept)");
+        return cap;
+    }
+
     private void BuildOsage()
     {
         var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0, [ChainType.Bust] = 0 };
         int chainIndex = 0;
         var used = new HashSet<int>(mExByNode.Keys);
+
+        // The game breaks on objects with too many physics nodes (hair and skirts stretching to
+        // the floor, the model missing, crashes): the longest chains are shortened until the
+        // total fits. Their last segments then move with the last node that is kept.
+        int cap = PhysicsNodeCap(used);
 
         foreach (var chain in mModel.SpringChains)
         {
@@ -671,6 +712,8 @@ public sealed class AvatarConverter
 
             if (filtered.Count == 0)
                 continue;
+            if (filtered.Count > cap)
+                filtered = filtered.Take(cap).ToList();
 
             var parent = NearestEx(mModel.Nodes[filtered[0].Node].Parent);
             var positions = filtered.Select(x => DivaPosition(x.Node)).ToList();
@@ -1592,6 +1635,8 @@ public sealed class AvatarConverter
         mLog($"Body: {body.Meshes.Count} meshes, {body.Meshes.Sum(x => x.Positions.Length)} vertices, " +
              $"{body.Skin.Bones.Count} skin bones; bounds centre ({sphere.Center.X:0.00}, {sphere.Center.Y:0.00}, {sphere.Center.Z:0.00}) " +
              $"radius {sphere.Radius:0.00}");
+        if (body.Skin.Bones.Count > 320)
+            mLog($"  warning: {body.Skin.Bones.Count} skin bones; avatars known to work in the game have had up to 313");
         return body;
     }
 

@@ -81,6 +81,13 @@ Edit the values, save the file and start the game: the avatar is converted again
 a section, or the whole file, to go back to the defaults. Textures added to the model later
 get their own section with the defaults.
 
+### Physics limit
+
+The game cannot handle more than about 200 physics nodes per avatar: past that, hair and skirts
+stretch to the floor, the model can disappear and the game can crash. Avatars with more are
+converted with their longest hair and skirt chains shortened (the log says when); the tips of
+those chains then move with the rest of the chain instead of swinging on their own.
+
 ### Texture folders (random textures)
 
 The first time a model is converted, VRoidDiva also creates a folder named after it next to it

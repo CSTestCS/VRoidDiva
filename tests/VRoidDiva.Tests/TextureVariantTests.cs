@@ -171,4 +171,25 @@ public class TextureVariantTests
         var (other, _) = VRoidDiva.Game.GameData.ChooseOsageBaseline(rin.Take(1));
         Assert.Equal("c_hair_osg", other.Name);
     }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void PhysicsNodesStayWithinWhatTheGameHandles(string sample)
+    {
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        var full = new AvatarConverter(model, SyntheticGame.Create(),
+            new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64, MaxPhysicsNodes = 100000 }, null).Convert();
+        int nodes = full.SkinParameters.Parameters.Sum(p => p.Nodes.Count);
+        if (nodes < 8)
+            return;
+
+        int limit = nodes * 2 / 3;
+        var capped = new AvatarConverter(model, SyntheticGame.Create(),
+            new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64, MaxPhysicsNodes = limit }, mOutput.WriteLine).Convert();
+        int kept = capped.SkinParameters.Parameters.Sum(p => p.Nodes.Count);
+        mOutput.WriteLine($"{nodes} nodes, limit {limit}, kept {kept}");
+        Assert.InRange(kept, 1, limit);
+        Assert.Equal(full.OsageChains, capped.OsageChains); // chains are shortened, never dropped
+        Assert.True(capped.Body.Skin.Bones.Count < full.Body.Skin.Bones.Count);
+    }
 }
