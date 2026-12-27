@@ -262,8 +262,23 @@ public static class Program
         finally
         {
             sLog?.Dispose();
+            // Starts where everything was up to date overwrite VRoidDiva.log; the last log in which
+            // an avatar was converted is kept as well.
+            if (sConverted)
+            {
+                try
+                {
+                    File.Copy(Path.Combine(modDirectory, "VRoidDiva.log"), Path.Combine(modDirectory, "VRoidDiva-last-conversion.log"), true);
+                }
+                catch
+                {
+                    // not essential
+                }
+            }
         }
     }
+
+    private static bool sConverted;
 
     public static int Run(string modDirectory, string gameDirectory, bool force)
     {
@@ -323,6 +338,7 @@ public static class Program
                     continue;
                 }
 
+                sConverted = true;
                 Log($"Converting {Path.GetFileName(vrmPath)} as '{settings.Name}' ({settings.Character})");
                 foreach (string warning in settings.Warnings)
                     Log($"  settings file: {warning}");

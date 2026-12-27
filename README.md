@@ -156,7 +156,7 @@ The module replaces the whole default costume, so none of Miku's own body shows 
   game's rotations around the avatar's own joints, and that physics chains start at the
   right places. The simulation follows the game's documented node types, but it has not
   been checked frame by frame against the real game. If something looks wrong in game,
-  please open an issue and attach `mods\VRoidDiva\VRoidDiva.log`.
+  please open an issue and attach `mods\VRoidDiva\VRoidDiva.log` (and `VRoidDiva-last-conversion.log`, the log of the last start that converted an avatar).
 - **The face depends on the game version.** It reads the game's performers at fixed
   addresses for Mega Mix+ version 1.03, the current Steam version. On any other version,
   the face turns itself off (see `VRoidDiva-runtime.log`) and the rest of the mod still
