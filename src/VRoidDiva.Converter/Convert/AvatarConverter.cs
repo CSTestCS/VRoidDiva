@@ -281,7 +281,7 @@ public sealed class AvatarConverter
     private Vector3 ToDivaDirection(Vector3 v) => Vector3.TransformNormal(v, mConversion);
     private Vector3 DivaPosition(int node) => ToDiva(VrmWorld(node));
 
-    private ReferenceBone Ref(string name) => mGame.Bones.TryGetValue(name, out var bone) ? bone : null;
+    private ReferenceBone Ref(string name) => name != null && mGame.Bones.TryGetValue(name, out var bone) ? bone : null;
 
     private void ComputeConversion()
     {
@@ -818,6 +818,8 @@ public sealed class AvatarConverter
              $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Bust]} bust, {kinds[ChainType.Other]} other); " +
              $"{BodyCapsules().Count} body collision capsules from the mesh; {mCollisionCount} collision shapes in all " +
              $"({mOsageBlocks.Sum(x => x.Nodes.Count)} physics nodes)");
+        if (mCollisionBones.Count > 0)
+            mLog($"  collisions follow the stock bones: {string.Join(", ", mCollisionBones)}");
         if (kinds[ChainType.Skirt] > 0)
             mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"  skirt draped over the body: {mDrapedSegments} of {mSkirtSegments} segments turned outward (up to {mDrapeMaxAngle:0} degrees)"));
@@ -1220,18 +1222,61 @@ public sealed class AvatarConverter
     private const float SkirtMoveCancel = 0.5f;
     private int mCollisionCount;
 
+    /// <summary>
+    /// The bone a collision is attached to. The game moves a collision with the matrix of the bone
+    /// it names, and the matrices of constraint EX nodes (the vrd_* bones that follow the stock
+    /// bones) stay unmoved in the list it reads: collisions on them stayed where the body is at
+    /// rest, so skirts and hair passed through a moving body. So a collision on a vrd_* bone (or on
+    /// a bone that rigidly follows one) is attached to the stock bone that bone follows, as the
+    /// game's own costumes attach theirs, in that bone's rest frame. The vrd_* bone turns with it,
+    /// so the shape keeps its place on the body.
+    /// </summary>
+    private (string Name, Vector3 Position, Quaternion Rotation) CollisionFrame(ExBone owner)
+    {
+        for (var bone = owner; bone != null;)
+        {
+            if (bone.Block is ConstraintBlock constraint)
+            {
+                // A stock EX node (n_hara_b_wj_ex for the spine) has the same trouble: its nearest
+                // real ancestor is used.
+                var reference = Ref(constraint.SourceNodeName);
+                for (int guard = 0; reference is { IsEx: true } && guard < 16; guard++)
+                    reference = Ref(reference.ParentName);
+                if (reference is { IsEx: false })
+                    return (reference.Name, reference.Position, reference.Rotation);
+                // Otherwise the stock bone the parent follows.
+            }
+            else if (bone.Block is not ExpressionBlock)
+                break;
+            string parentName = bone.ParentName;
+            if (parentName == null || !mExByName.TryGetValue(parentName, out bone))
+            {
+                // The parent is a stock bone itself (vrd_hips hangs from the hips' stock bone).
+                var stock = Ref(parentName);
+                if (stock is { IsEx: false })
+                    return (stock.Name, stock.Position, stock.Rotation);
+                break;
+            }
+        }
+        return (owner.Name, owner.Position, owner.Rotation);
+    }
+
     /// <summary>A shape as a DIVA osage collision: type 1 ball (sphere), 2 cylinder (capsule), in its bone's frame.</summary>
     private OsageCollisionParameter ShapeCollision(Shape shape)
     {
-        var owner = mExByName[shape.Owner];
+        var (name, position, rotation) = CollisionFrame(mExByName[shape.Owner]);
+        if (name != shape.Owner)
+            mCollisionBones.Add($"{shape.Owner} → {name}");
         bool capsule = shape.Capsule && Vector3.DistanceSquared(shape.A, shape.B) > 1e-10f;
         var collision = new OsageCollisionParameter { Type = capsule ? 2u : 1u, Radius = shape.Radius };
-        collision.Bone0.Name = owner.Name;
-        collision.Bone0.Position = Vector3.Transform(shape.A - owner.Position, Quaternion.Inverse(owner.Rotation));
-        collision.Bone1.Name = owner.Name;
-        collision.Bone1.Position = Vector3.Transform((capsule ? shape.B : shape.A) - owner.Position, Quaternion.Inverse(owner.Rotation));
+        collision.Bone0.Name = name;
+        collision.Bone0.Position = Vector3.Transform(shape.A - position, Quaternion.Inverse(rotation));
+        collision.Bone1.Name = name;
+        collision.Bone1.Position = Vector3.Transform((capsule ? shape.B : shape.A) - position, Quaternion.Inverse(rotation));
         return collision;
     }
+
+    private readonly SortedSet<string> mCollisionBones = new();
 
     private OsageSkinParameter CreateOsageParameter(OsageBlock block, List<SpringJoint> joints, SpringChain chain, ChainType kind)
     {

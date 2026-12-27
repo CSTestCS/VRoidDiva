@@ -1396,6 +1396,7 @@ typedef struct swap_texture
     char **names;    /* count + 1: the texture's own picture is "the first" */
     int file;        /* index into g_swap_files */
     long long offset; /* of the first other picture */
+    int hits;         /* times recognised */
 } swap_texture;
 
 typedef HRESULT(STDMETHODCALLTYPE *create_texture2d_fn)(ID3D11Device *, const D3D11_TEXTURE2D_DESC *,
@@ -1556,13 +1557,15 @@ static HRESULT STDMETHODCALLTYPE hook_create_texture2d(ID3D11Device *device, con
         swap_texture *t = &g_swaps[i];
         if (t->format != format || t->width != desc->Width || t->height != desc->Height || t->mips != desc->MipLevels)
             continue;
-        alike = i;
+        if (alike < 0 && !t->hits)
+            alike = i; /* a texture of that size not recognised yet: worth a note if nothing matches */
         if (!initial)
             break;
         if (!hash && !(hash = texture_hash(desc, initial, block)))
             break;
         if (hash != t->hash)
             continue;
+        t->hits++;
 
         {
             int pick = next_random((int)t->count + 1);

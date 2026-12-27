@@ -264,6 +264,38 @@ public class BodyCollisionTests
 
     [Theory]
     [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void BodyCollisionsHangOnStockBonesTheGameMoves(string sample)
+    {
+        var model = VRoidDiva.Vrm.VrmModel.Load(Samples.PathOf(sample));
+        var game = SyntheticGame.Create();
+        var result = new VRoidDiva.Convert.AvatarConverter(model, game,
+            new VRoidDiva.Convert.ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64 }, mOutput.WriteLine).Convert();
+
+        var collisions = result.SkinParameters.Parameters.SelectMany(p => p.Collisions).ToList();
+        Assert.NotEmpty(collisions);
+        // The game leaves the matrices of the vrd_* constraint bones unmoved for collisions.
+        Assert.DoesNotContain(collisions, c => c.Bone0.Name.StartsWith("vrd_") || c.Bone1.Name.StartsWith("vrd_"));
+
+        // Each fitted body capsule is still where the body is, at rest, on its stock bone.
+        foreach (var (a, b, radius) in result.BodyCapsules)
+        {
+            var used = collisions.Where(c => c.Type == 2 && MathF.Abs(c.Radius - radius) < 1e-5f).ToList();
+            if (used.Count == 0)
+                continue; // a capsule no chain needed
+            var match = used.Select(c =>
+            {
+                var bone = game.Bones[c.Bone0.Name];
+                Assert.False(bone.IsEx);
+                var p0 = bone.Position + Vector3.Transform(c.Bone0.Position, bone.Rotation);
+                var p1 = bone.Position + Vector3.Transform(c.Bone1.Position, bone.Rotation);
+                return Vector3.Distance(p0, a) + Vector3.Distance(p1, b);
+            }).Min();
+            Assert.True(match < 1e-3f, $"capsule radius {radius}: off by {match}");
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
     public void SkirtsFollowTheBodyAndTiesCollideWithTheBreasts(string sample)
     {
         var model = VRoidDiva.Vrm.VrmModel.Load(Samples.PathOf(sample));
