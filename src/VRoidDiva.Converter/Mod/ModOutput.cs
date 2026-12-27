@@ -78,7 +78,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 19; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline
+    public const int ManifestVersion = 20; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline; 20: skirt baseline from any module
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 

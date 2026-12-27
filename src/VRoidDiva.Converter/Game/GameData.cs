@@ -538,49 +538,88 @@ public sealed class GameData : IDisposable
                 $"; shaders: {string.Join(", ", obj.Materials.Select(x => x.ShaderName).Distinct())}");
         }
 
-        // A stock osage parameter (hair or skirt of the default costume) as the physics baseline.
-        // Every chain of every file is considered: the first one can be anything (Rin's is a belt,
-        // whose settings made hair and skirts stretch without end).
-        var candidates = new List<(OsageSkinParameter Parameter, string File)>();
-        foreach (string obj in ReferenceObjects)
-        {
-            var bytes = ReadFile($"rom/skin_param/ext_skp_{obj.ToLowerInvariant()}.txt");
-            if (bytes == null)
-                continue;
+        // A stock skirt chain as the physics baseline: from the default costume if it has one,
+        // otherwise from any other module of the character (Rin's default costume has no skirt
+        // chain: its first chain is a belt).
+        string prefix = $"rom/skin_param/ext_skp_{Character.Prefix.ToLowerInvariant()}itm";
+        var files = ReferenceObjects.Select(x => $"rom/skin_param/ext_skp_{x.ToLowerInvariant()}.txt")
+            .Concat(mFiles.Keys.Where(x => x.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        int read = 0;
 
-            try
+        IEnumerable<(string File, List<OsageSkinParameter> Parameters)> Sets()
+        {
+            foreach (string file in files)
             {
-                var set = BinaryFile.Load<OsageSkinParameterSet>(new MemoryStream(bytes));
-                candidates.AddRange(set.Parameters.Select(x => (x, $"ext_skp_{obj.ToLowerInvariant()}.txt")));
-            }
-            catch (Exception e)
-            {
-                log?.Invoke($"  ext_skp_{obj.ToLowerInvariant()}.txt could not be read: {e.Message}");
+                var bytes = ReadFile(file);
+                if (bytes == null)
+                    continue;
+                List<OsageSkinParameter> parameters = null;
+                try
+                {
+                    parameters = BinaryFile.Load<OsageSkinParameterSet>(new MemoryStream(bytes)).Parameters;
+                }
+                catch (Exception e)
+                {
+                    log?.Invoke($"  {Path.GetFileName(file)} could not be read: {e.Message}");
+                }
+                if (parameters == null)
+                    continue;
+                read++;
+                yield return (file, parameters);
             }
         }
 
-        var best = candidates.Where(x => IsPlausibleOsage(x.Parameter))
-            .OrderByDescending(x => OsageScore(x.Parameter.Name))
-            .ThenByDescending(x => x.Parameter.Nodes.Count)
-            .FirstOrDefault();
-        OsageTemplate = best.Parameter;
-        log?.Invoke(OsageTemplate != null
-            ? $"Physics baseline: {OsageTemplate.Name} from {best.File} ({candidates.Count} stock chains considered)"
-            : $"Physics baseline: built-in defaults (none of {candidates.Count} stock chains was usable)");
+        var (template, source) = ChooseOsageBaseline(Sets());
+        OsageTemplate = template;
+        var invariant = System.Globalization.CultureInfo.InvariantCulture;
+        log?.Invoke(template != null
+            ? FormattableString.Invariant(
+                  $"Physics baseline: {template.Name} from {Path.GetFileName(source)} ({(IsSkirt(template.Name) ? "skirt" : "no skirt found")}, {read} stock physics files read): force {template.Force:0.####} air {template.AirResistance:0.###} friction {template.Friction:0.###} stiffness {template.Stiffness:0.###} weights ") +
+              string.Join("/", template.Nodes.Select(n => n.Weight.ToString("0.##", invariant)))
+            : $"Physics baseline: built-in defaults ({read} stock physics files read, no usable chain)");
     }
 
-    /// <summary>Hair first, then skirts, then anything else that swings; belts and ties last.</summary>
-    private static int OsageScore(string name)
+    /// <summary>
+    /// The first skirt chain (the longest of its file) in the files, read in order; when no file has
+    /// one, the first ordinary chain that is not a belt, tie or ribbon.
+    /// </summary>
+    internal static (OsageSkinParameter Parameter, string File) ChooseOsageBaseline(
+        IEnumerable<(string File, List<OsageSkinParameter> Parameters)> sets)
+    {
+        (OsageSkinParameter, string) fallback = (null, null);
+        foreach (var (file, parameters) in sets)
+        {
+            var skirt = parameters.Where(x => IsSkirt(x.Name) && IsUsableOsage(x)).OrderByDescending(x => x.Nodes.Count).FirstOrDefault();
+            if (skirt != null)
+                return (skirt, file);
+            if (fallback.Item1 == null)
+            {
+                var other = parameters.FirstOrDefault(x => IsPlausibleOsage(x) && !IsBeltLike(x.Name));
+                if (other != null)
+                    fallback = (other, file);
+            }
+        }
+        return fallback;
+    }
+
+    private static bool IsSkirt(string name)
     {
         string n = (name ?? "").ToLowerInvariant();
-        if (n.Contains("hair") || n.Contains("kami"))
-            return 3;
-        if (n.Contains("skirt") || n.Contains("skt"))
-            return 2;
-        if (n.Contains("belt") || n.Contains("tie") || n.Contains("ribbon") || n.Contains("chain"))
-            return 0;
-        return 1;
+        return n.Contains("skirt") || n.Contains("skt");
     }
+
+    private static bool IsBeltLike(string name)
+    {
+        string n = (name ?? "").ToLowerInvariant();
+        return n.Contains("belt") || n.Contains("tie") || n.Contains("ribbon") || n.Contains("chain") || n.Contains("strap");
+    }
+
+    /// <summary>A chain whose numbers can be used at all (finite, several nodes, positive weights).</summary>
+    private static bool IsUsableOsage(OsageSkinParameter p) =>
+        p.Nodes.Count > 1 && p.Nodes.All(n => n.Weight > 0 && float.IsFinite(n.Weight)) &&
+        float.IsFinite(p.Force + p.ForceGain + p.AirResistance + p.Friction + p.Stiffness + p.MoveCancel + p.HingeY + p.HingeZ);
 
     /// <summary>Values a normal hanging chain has; anything else is not used as a baseline.</summary>
     internal static bool IsPlausibleOsage(OsageSkinParameter p) =>

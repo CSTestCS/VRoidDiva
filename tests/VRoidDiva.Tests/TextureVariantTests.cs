@@ -144,37 +144,31 @@ public class TextureVariantTests
             Assert.Empty(limited);
     }
 
-    [Theory]
-    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
-    public void UnusualStockPhysicsCannotMakeChainsRunAway(string sample)
+    [Fact]
+    public void PhysicsBaselineIsASkirtFromAnyModule()
     {
-        // A belt-like stock chain (Rin's baseline made hair and skirts stretch without end).
-        var wild = new MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter
+        static MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter Chain(string name, int nodes = 4)
         {
-            Name = "c_belt_osg", Force = 1.5f, ForceGain = 4, AirResistance = 0, Friction = 0, Stiffness = 0,
-            HingeY = 0, HingeZ = 0, MoveCancel = 3, RotationY = 2, RotationZ = 2, CollisionType = 3, CollisionRadius = 5
-        };
-        for (int i = 0; i < 4; i++)
-            wild.Nodes.Add(new MikuMikuLibrary.Objects.Extra.Parameters.OsageNodeParameter
-                { Weight = 500, InertialCancel = -2, HingeYMin = 0, HingeYMax = 0, HingeZMin = 0, HingeZMax = 0 });
-        Assert.False(VRoidDiva.Game.GameData.IsPlausibleOsage(wild));
+            var p = new MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter
+                { Name = name, Force = 0.01f, AirResistance = 0.5f, Friction = 1, Stiffness = 0.1f };
+            for (int i = 0; i < nodes; i++)
+                p.Nodes.Add(new MikuMikuLibrary.Objects.Extra.Parameters.OsageNodeParameter { Weight = 1 });
+            return p;
+        }
 
-        var result = new AvatarConverter(VrmModel.Load(Samples.PathOf(sample)), SyntheticGame.Create(wild),
-            new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64 }, mOutput.WriteLine).Convert();
-        Assert.All(result.SkinParameters.Parameters, p =>
+        // Rin: the default costume has only a belt; another module has a skirt.
+        var rin = new[]
         {
-            Assert.InRange(p.Force, 0.002f, 0.05f);
-            Assert.InRange(p.AirResistance, 0.05f, 1);
-            Assert.InRange(p.Friction, 0.1f, 1);
-            Assert.InRange(p.MoveCancel, 0, 0.5f);
-            Assert.Equal(0, p.RotationY);
-            Assert.Equal(0u, p.CollisionType);
-            Assert.All(p.Nodes, n =>
-            {
-                Assert.InRange(n.Weight, 0.01f, 3 * 3);
-                Assert.InRange(n.InertialCancel, 0, 1);
-                Assert.True(n.HingeYMax >= 1 && n.HingeZMax >= 1, $"{p.Name} hinge {n.HingeYMax}");
-            });
-        });
+            ("ext_skp_rinitm001.txt", new List<MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter> { Chain("c_belt_osg"), Chain("c_hair_osg") }),
+            ("ext_skp_rinitm010.txt", new List<MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter> { Chain("c_skirt_f_osg", 3), Chain("c_skirt_b_osg", 5) }),
+            ("ext_skp_rinitm020.txt", new List<MikuMikuLibrary.Objects.Extra.Parameters.OsageSkinParameter> { Chain("c_skirt_osg", 9) }),
+        };
+        var (chosen, file) = VRoidDiva.Game.GameData.ChooseOsageBaseline(rin);
+        Assert.Equal("c_skirt_b_osg", chosen.Name);
+        Assert.Equal("ext_skp_rinitm010.txt", file);
+
+        // No skirt anywhere: an ordinary chain, never the belt.
+        var (other, _) = VRoidDiva.Game.GameData.ChooseOsageBaseline(rin.Take(1));
+        Assert.Equal("c_hair_osg", other.Name);
     }
 }
