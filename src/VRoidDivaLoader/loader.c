@@ -475,6 +475,13 @@ static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const 
         }
         track(*buffer, &used, matches, count, initial->pSysMem, desc->ByteWidth, dynamic);
     }
+    for (i = 1; i < count; i++)
+    {
+        if (matches[i].avatar != matches[0].avatar)
+            runtime_log("warning: one face matches the face data of items %d and %d (avatars made from the same "
+                        "VRoid face, converted before faces were signed); their faces can get mixed up",
+                        matches[0].avatar->item_number, matches[i].avatar->item_number);
+    }
     for (i = 0; i < count; i++)
         runtime_log("face mesh %d of item %d found in a %s vertex buffer (%u bytes, offset %u, %u vertices, stride %u)",
                     mesh_index(&matches[i]), matches[i].avatar->item_number,
@@ -1402,6 +1409,250 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
     }
 }
 
+/* ------------------------------------------------------------------ random textures */
+
+/*
+ * An avatar whose texture folders hold several pictures is converted into several versions of
+ * its object set file (rom/objset/<set>.farc, <set>.vrdv1.farc, ...), listed in
+ * texture_versions.txt. Each time the game opens the file, one version is picked at random, so
+ * every load of the avatar (a song, the module screen) can show other textures. The game reads
+ * the file through the Windows file functions it imports; those imports are redirected here.
+ */
+#define MAX_VERSIONED 128
+typedef struct versioned_file
+{
+    wchar_t name[64]; /* e.g. mikitm8001.farc */
+    int count;        /* versions, the file itself included */
+    int pick;         /* 0: the file itself */
+    ULONGLONG picked_at;
+} versioned_file;
+
+static versioned_file g_versioned[MAX_VERSIONED];
+static int g_versioned_count;
+static CRITICAL_SECTION g_versioned_lock;
+static uint64_t g_random_state;
+
+typedef HANDLE(WINAPI *create_file_w_fn)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+typedef HANDLE(WINAPI *create_file_a_fn)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+typedef BOOL(WINAPI *get_attributes_w_fn)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+typedef BOOL(WINAPI *get_attributes_a_fn)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+static create_file_w_fn g_create_file_w;
+static create_file_a_fn g_create_file_a;
+static get_attributes_w_fn g_get_attributes_w;
+static get_attributes_a_fn g_get_attributes_a;
+
+static int next_random(int below)
+{
+    g_random_state ^= g_random_state << 13;
+    g_random_state ^= g_random_state >> 7;
+    g_random_state ^= g_random_state << 17;
+    return (int)(g_random_state % (uint64_t)below);
+}
+
+static void load_versioned(void)
+{
+    wchar_t path[MAX_PATH * 2];
+    char line[256];
+    FILE *file;
+    LARGE_INTEGER counter;
+
+    _snwprintf(path, MAX_PATH * 2, L"%s\\texture_versions.txt", g_mod_dir);
+    if (!(file = _wfopen(path, L"r")))
+        return;
+    while (fgets(line, sizeof(line), file) && g_versioned_count < MAX_VERSIONED)
+    {
+        char name[64];
+        int count;
+        if (line[0] == '#' || sscanf(line, "%63s %d", name, &count) != 2 || count < 2)
+            continue;
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, g_versioned[g_versioned_count].name, 64);
+        g_versioned[g_versioned_count].count = count;
+        runtime_log("random textures: %s has %d versions", name, count);
+        g_versioned_count++;
+    }
+    fclose(file);
+    QueryPerformanceCounter(&counter);
+    g_random_state = (uint64_t)counter.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ 0x9E3779B97F4A7C15ull;
+    if (!g_random_state)
+        g_random_state = 1;
+}
+
+/*
+ * The path of the version to open in place of `path`, or 0 to open `path` itself. One pick
+ * holds while the game keeps touching the file (size, open, read), and a new one is made when
+ * it comes back to it after a pause: the next time the avatar is loaded.
+ */
+static int versioned_path(const wchar_t *path, wchar_t *out, size_t capacity)
+{
+    const wchar_t *file = path, *p;
+    int i, pick = 0;
+    size_t directory;
+
+    if (!g_versioned_count || !path)
+        return 0;
+    for (p = path; *p; p++)
+    {
+        if (*p == L'\\' || *p == L'/')
+            file = p + 1;
+    }
+    for (i = 0; i < g_versioned_count; i++)
+    {
+        if (_wcsicmp(file, g_versioned[i].name) == 0)
+            break;
+    }
+    if (i == g_versioned_count)
+        return 0;
+
+    EnterCriticalSection(&g_versioned_lock);
+    {
+        versioned_file *v = &g_versioned[i];
+        ULONGLONG now = GetTickCount64();
+        if (!v->picked_at || now - v->picked_at > 4000)
+        {
+            v->pick = next_random(v->count);
+            runtime_log("random textures: %ls loads as version %d of %d", v->name, v->pick + 1, v->count);
+        }
+        v->picked_at = now;
+        pick = v->pick;
+    }
+    LeaveCriticalSection(&g_versioned_lock);
+    if (pick == 0)
+        return 0;
+
+    directory = (size_t)(file - path);
+    if (directory + wcslen(file) + 16 >= capacity)
+        return 0;
+    memcpy(out, path, directory * sizeof(wchar_t));
+    _snwprintf(out + directory, capacity - directory, L"%.*ls.vrdv%d.farc", (int)(wcslen(file) - 5), file, pick);
+    return 1;
+}
+
+static int versioned_path_a(LPCSTR path, wchar_t *wide, wchar_t *out, size_t capacity)
+{
+    if (!g_versioned_count || !path || !MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH * 2))
+        return 0;
+    return versioned_path(wide, out, capacity);
+}
+
+static HANDLE WINAPI hook_create_file_w(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+                                        DWORD disposition, DWORD flags, HANDLE templ)
+{
+    wchar_t other[MAX_PATH * 2];
+    if (versioned_path(path, other, MAX_PATH * 2))
+    {
+        HANDLE h = g_create_file_w(other, access, share, security, disposition, flags, templ);
+        if (h != INVALID_HANDLE_VALUE)
+            return h;
+        runtime_log("random textures: %ls could not be opened (error %lu); the first version is used", other, GetLastError());
+    }
+    return g_create_file_w(path, access, share, security, disposition, flags, templ);
+}
+
+static HANDLE WINAPI hook_create_file_a(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
+                                        DWORD disposition, DWORD flags, HANDLE templ)
+{
+    wchar_t wide[MAX_PATH * 2], other[MAX_PATH * 2];
+    if (versioned_path_a(path, wide, other, MAX_PATH * 2))
+    {
+        HANDLE h = (g_create_file_w ? g_create_file_w : CreateFileW)(other, access, share, security, disposition, flags, templ);
+        if (h != INVALID_HANDLE_VALUE)
+            return h;
+    }
+    return g_create_file_a(path, access, share, security, disposition, flags, templ);
+}
+
+static BOOL WINAPI hook_get_attributes_w(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    wchar_t other[MAX_PATH * 2];
+    if (versioned_path(path, other, MAX_PATH * 2) && g_get_attributes_w(other, level, info))
+        return TRUE;
+    return g_get_attributes_w(path, level, info);
+}
+
+static BOOL WINAPI hook_get_attributes_a(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
+{
+    wchar_t wide[MAX_PATH * 2], other[MAX_PATH * 2];
+    if (versioned_path_a(path, wide, other, MAX_PATH * 2) && GetFileAttributesExW(other, level, info))
+        return TRUE;
+    return g_get_attributes_a(path, level, info);
+}
+
+/* Points one module's imports of the named functions at the hooks; returns how many were changed. */
+static int patch_imports(HMODULE module, const char *name, void *hook, void **original)
+{
+    uint8_t *base = (uint8_t *)module;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY *dir;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    int changed = 0;
+
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress)
+        return 0;
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress); imp->Name; imp++)
+    {
+        IMAGE_THUNK_DATA *names, *slots;
+        if (!imp->OriginalFirstThunk || !imp->FirstThunk)
+            continue;
+        names = (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
+        slots = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++)
+        {
+            IMAGE_IMPORT_BY_NAME *by_name;
+            DWORD old;
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                continue;
+            by_name = (IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData);
+            if (strcmp((const char *)by_name->Name, name) != 0 || (void *)slots->u1.Function == hook)
+                continue;
+            if (!VirtualProtect(&slots->u1.Function, sizeof(void *), PAGE_READWRITE, &old))
+                continue;
+            if (!*original)
+                *original = (void *)slots->u1.Function;
+            slots->u1.Function = (ULONG_PTR)hook;
+            VirtualProtect(&slots->u1.Function, sizeof(void *), old, &old);
+            changed++;
+        }
+    }
+    return changed;
+}
+
+static void install_texture_versions(void)
+{
+    static const wchar_t *modules[] = { NULL, L"ucrtbase.dll", L"msvcp140.dll", L"vcruntime140.dll" };
+    int m, changed = 0;
+
+    load_versioned();
+    if (!g_versioned_count)
+        return;
+    InitializeCriticalSection(&g_versioned_lock);
+    for (m = 0; m < (int)(sizeof(modules) / sizeof(modules[0])); m++)
+    {
+        HMODULE module = GetModuleHandleW(modules[m]);
+        if (!module || (m > 0 && module == GetModuleHandleW(NULL)))
+            continue;
+        changed += patch_imports(module, "CreateFileW", (void *)hook_create_file_w, (void **)&g_create_file_w);
+        changed += patch_imports(module, "CreateFileA", (void *)hook_create_file_a, (void **)&g_create_file_a);
+        changed += patch_imports(module, "GetFileAttributesExW", (void *)hook_get_attributes_w, (void **)&g_get_attributes_w);
+        changed += patch_imports(module, "GetFileAttributesExA", (void *)hook_get_attributes_a, (void **)&g_get_attributes_a);
+    }
+    /* The hooks call on through these; a function nobody imported still needs one. */
+    if (!g_create_file_w)
+        g_create_file_w = CreateFileW;
+    if (!g_create_file_a)
+        g_create_file_a = CreateFileA;
+    if (!g_get_attributes_w)
+        g_get_attributes_w = GetFileAttributesExW;
+    if (!g_get_attributes_a)
+        g_get_attributes_a = GetFileAttributesExA;
+    runtime_log(changed ? "random textures ready (%d file imports redirected)"
+                        : "random textures off: the game imports no file functions this DLL can redirect (%d)", changed);
+}
+
 __declspec(dllexport) void Init(void)
 {
     InitializeCriticalSection(&g_lock);
@@ -1412,6 +1663,7 @@ __declspec(dllexport) void Init(void)
 
     run_converter();
     load_morphs();
+    install_texture_versions();
     runtime_log("Init done (build %s): %d avatar(s) with face data", VRD_BUILD_ID, g_avatar_count);
     AddVectoredExceptionHandler(0, crash_handler);
 }

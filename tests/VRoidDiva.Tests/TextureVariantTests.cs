@@ -1,3 +1,4 @@
+using System.Numerics;
 using VRoidDiva.Convert;
 using VRoidDiva.Vrm;
 using Xunit;
@@ -288,6 +289,105 @@ public class BodyCollisionTests
             Assert.All(result.BustSpheres, b => Assert.InRange(b.Radius, 0.01f, 0.2f));
             var bustRadii = result.BustSpheres.Select(b => b.Radius).ToList();
             mOutput.WriteLine($"chains colliding with the breasts: {result.SkinParameters.Parameters.Count(p => p.Collisions.Any(c => bustRadii.Any(r => MathF.Abs(r - c.Radius) < 1e-4f)))}");
+        }
+    }
+}
+
+public class TextureVersionTests
+{
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void SeveralPicturesBecomeVersionsOfTheAvatarWithTheSameIds(string sample)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "vroiddiva-ver-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string vrmPath = Path.Combine(dir, sample);
+        File.Copy(Samples.PathOf(sample), vrmPath);
+        try
+        {
+            var model = VrmModel.Load(vrmPath);
+            var textures = TextureVariants.TexturesOf(model);
+            if (textures.Count < 2)
+                return;
+            TextureVariants.Prepare(vrmPath, model);
+            var materials = new MaterialSettings();
+            Assert.Empty(TextureVariants.Combinations(vrmPath, model, materials, new Random(1), null));
+
+            // Two folders with two pictures each: every combination, each once.
+            string root = TextureVariants.FolderFor(vrmPath);
+            foreach (var (_, key) in textures.Take(2))
+            {
+                string folder = Path.Combine(root, TextureVariants.FolderName(key));
+                string original = Directory.GetFiles(folder)[0];
+                File.Copy(original, Path.Combine(folder, "other" + Path.GetExtension(original)));
+            }
+            var combinations = TextureVariants.Combinations(vrmPath, model, materials, new Random(2), null);
+            Assert.Equal(4, combinations.Count);
+            Assert.Equal(4, combinations.Select(c => string.Join("|", c.Values.OrderBy(x => x.Image).Select(x => x.File))).Distinct().Count());
+
+            // A third folder with three: 12 combinations, so MaxVersions different ones.
+            {
+                string folder = Path.Combine(root, TextureVariants.FolderName(textures[^1].Key));
+                string original = Directory.GetFiles(folder)[0];
+                File.Copy(original, Path.Combine(folder, "b" + Path.GetExtension(original)));
+                File.Copy(original, Path.Combine(folder, "c" + Path.GetExtension(original)));
+            }
+            if (textures.Count >= 3)
+            {
+                combinations = TextureVariants.Combinations(vrmPath, model, materials, new Random(3), null);
+                Assert.Equal(TextureVariants.MaxVersions, combinations.Count);
+            }
+
+            // Versions share every ID with the first, so the databases fit all of them.
+            var game = SyntheticGame.Create();
+            ConvertResult Convert(Dictionary<int, TextureChoice> c) => new AvatarConverter(model, game,
+                new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64, TextureChoices = c }).Convert();
+            var first = Convert(combinations[0]);
+            VRoidDiva.Mod.IdAllocator.AssignObjectIds(first, new VRoidDiva.Mod.AvatarManifest(), null, 1);
+            var second = Convert(combinations[1]);
+            Assert.True(AvatarConverter.CopyIds(first, second));
+            Assert.Equal(first.ObjectSet.Objects.Select(x => x.Id), second.ObjectSet.Objects.Select(x => x.Id));
+            Assert.Equal(first.ObjectSet.TextureSet.Textures.Select(x => x.Id), second.ObjectSet.TextureSet.Textures.Select(x => x.Id));
+            static IEnumerable<uint> Refs(ConvertResult r) =>
+                r.ObjectSet.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures).Select(x => x.TextureId);
+            Assert.Equal(Refs(first), Refs(second)); // the materials point at the same IDs
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+}
+
+public class FaceSignatureTests
+{
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void TwoAvatarsWithTheSameFaceGetFacesThatTellApart(string sample)
+    {
+        var model = VRoidDiva.Vrm.VrmModel.Load(Samples.PathOf(sample));
+        VRoidDiva.Convert.ConvertResult Convert(uint id)
+        {
+            var r = new VRoidDiva.Convert.AvatarConverter(model, SyntheticGame.Create(),
+                new VRoidDiva.Convert.ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64 }).Convert();
+            VRoidDiva.Convert.AvatarConverter.SignFaces(r, id);
+            return r;
+        }
+
+        var a = Convert(3817);
+        var b = Convert(3818);
+        if (a.Morphs.Count == 0)
+            return;
+        for (int m = 0; m < a.Morphs.Count; m++)
+        {
+            var pa = a.Morphs[m].Positions;
+            var pb = b.Morphs[m].Positions;
+            Assert.NotEqual(pa[0], pb[0]); // the runtime finds faces by these exact values
+            Assert.True(Vector3.Distance(pa[0], pb[0]) < 1e-4f, "the signature must not be visible");
+            // The vertex data written to the object is the same as the face data's.
+            var meshes = a.ObjectSet.Objects.SelectMany(o => o.Meshes).Where(x => x.Name == a.Morphs[m].Name).ToList();
+            Assert.NotEmpty(meshes);
+            Assert.Contains(meshes, mesh => mesh.Positions.Length == pa.Length && mesh.Positions[0] == pa[0] && mesh.Positions[1] == pa[1]);
         }
     }
 }

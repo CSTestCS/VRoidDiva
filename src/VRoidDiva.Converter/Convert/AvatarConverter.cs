@@ -1887,6 +1887,87 @@ public sealed class AvatarConverter
         }
     }
 
+    /// <summary>
+    /// Makes the avatar's face meshes tell apart from every other avatar's: VRoidDiva.dll finds a
+    /// face by its exact vertex positions, and two avatars made from the same VRoid base face
+    /// otherwise share them (one then got the other's blend shapes and the other none). The lowest
+    /// mantissa bits of the first two vertices take the signature (the object set ID, unique to
+    /// the avatar): a change far below a micrometre.
+    /// </summary>
+    /// <summary>
+    /// Gives another version of the avatar (other pictures) the IDs of the first. False if the
+    /// two differ in more than their pictures and materials.
+    /// </summary>
+    public static bool CopyIds(ConvertResult from, ConvertResult to)
+    {
+        var a = from.ObjectSet;
+        var b = to.ObjectSet;
+        if (a.Objects.Count != b.Objects.Count || a.TextureSet.Textures.Count != b.TextureSet.Textures.Count)
+            return false;
+        for (int i = 0; i < a.Objects.Count; i++)
+        {
+            if (a.Objects[i].Name != b.Objects[i].Name)
+                return false;
+            b.Objects[i].Id = a.Objects[i].Id;
+        }
+
+        var map = new Dictionary<uint, uint>();
+        for (int i = 0; i < a.TextureSet.Textures.Count; i++)
+        {
+            map[b.TextureSet.Textures[i].Id] = a.TextureSet.Textures[i].Id;
+            b.TextureSet.Textures[i].Id = a.TextureSet.Textures[i].Id;
+            b.TextureSet.Textures[i].Name = a.TextureSet.Textures[i].Name;
+        }
+        foreach (var texture in b.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures))
+        {
+            if (map.TryGetValue(texture.TextureId, out uint id))
+                texture.TextureId = id;
+        }
+        if (b.TextureIds != null && a.TextureIds != null)
+        {
+            b.TextureIds.Clear();
+            b.TextureIds.AddRange(a.TextureIds);
+        }
+        // The face data is shared by all versions: same vertex positions, same signature.
+        for (int m = 0; m < Math.Min(from.Morphs.Count, to.Morphs.Count); m++)
+        {
+            var pa = from.Morphs[m].Positions;
+            var pb = to.Morphs[m].Positions;
+            if (pa.Length != pb.Length)
+                return false;
+            Array.Copy(pa, pb, Math.Min(2, pa.Length));
+        }
+        return true;
+    }
+
+    public static void SignFaces(ConvertResult result, uint signature)
+    {
+        var done = new HashSet<Vector3[]>(ReferenceEqualityComparer.Instance);
+        foreach (var morph in result.Morphs)
+        {
+            var positions = morph.Positions;
+            if (positions.Length < 2 || !done.Add(positions))
+                continue;
+            uint bits = signature;
+            for (int v = 0; v < 2; v++)
+            {
+                var p = positions[v];
+                p.X = WithLowBits(p.X, ref bits);
+                p.Y = WithLowBits(p.Y, ref bits);
+                p.Z = WithLowBits(p.Z, ref bits);
+                positions[v] = p;
+            }
+        }
+    }
+
+    private static float WithLowBits(float value, ref uint bits)
+    {
+        int raw = BitConverter.SingleToInt32Bits(value);
+        raw = (raw & ~0x3F) | (int)(bits & 0x3F);
+        bits >>= 6;
+        return BitConverter.Int32BitsToSingle(raw);
+    }
+
     private void AddMorphMesh(Mesh mesh, List<uint> vertexOrder, Vector3[][] visemeDeltas, (int Side, float Weight)[] eyeWeights)
     {
         var vertices = new List<int>();

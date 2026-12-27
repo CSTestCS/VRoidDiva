@@ -478,24 +478,49 @@ public static class Program
         Log($"  IDs: module {manifest.ModuleId}, item {manifest.ItemNumber}, costume {manifest.CostumeId} (COS_{manifest.CostumeId + 1:D3}); " +
             $"placeholder items {string.Join(", ", manifest.CoverItems.Select(x => $"{x.Number} for '{x.Source}'"))}");
 
-        var converter = new AvatarConverter(model, game,
-            new ConvertOptions
-            {
-                ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
-                ExpressionStrength = settings.Expressions, BlinkStrength = settings.Blink,
-                Materials = settings.Materials,
-                Physics = settings.Physics,
-                DiagnosticVariants = false,
-                TextureChoices = PickTextures(vrmPath, model, settings)
-            }, m => Log("  " + m));
+        var combinations = TextureCombinations(vrmPath, model, settings);
+        ConvertOptions Options(Dictionary<int, TextureChoice> textures) => new()
+        {
+            ObjectSetName = manifest.ObjectSetName, MaxTextureSize = settings.MaxTextureSize, LipSyncStrength = settings.LipSync,
+            ExpressionStrength = settings.Expressions, BlinkStrength = settings.Blink,
+            Materials = settings.Materials,
+            Physics = settings.Physics,
+            DiagnosticVariants = false,
+            TextureChoices = textures
+        };
+        var converter = new AvatarConverter(model, game, Options(combinations.FirstOrDefault() ?? new()), m => Log("  " + m));
         var result = converter.Convert();
         IdAllocator.AssignObjectIds(result, manifest, ids, slot);
+        AvatarConverter.SignFaces(result, manifest.ObjectSetId);
         Log($"  Object set ID {manifest.ObjectSetId}, object IDs {string.Join(", ", result.ObjectSet.Objects.Select(x => x.Id))}, " +
             $"{result.ObjectSet.TextureSet.Textures.Count} textures from ID {result.ObjectSet.TextureSet.Textures.Select(x => x.Id).DefaultIfEmpty().Min()}");
         foreach (string note in result.Notes)
             Log("  note: " + note);
 
         ModOutput.WriteAvatarFiles(modDirectory, manifest, result);
+
+        // Random textures: the other versions, with the same IDs (only the pictures differ).
+        manifest.Versions = 1;
+        for (int v = 1; v < combinations.Count; v++)
+        {
+            try
+            {
+                var other = new AvatarConverter(model, game, Options(combinations[v]), null).Convert();
+                if (!AvatarConverter.CopyIds(result, other))
+                {
+                    Log($"  random textures: version {v + 1} differs in more than its pictures; left out");
+                    continue;
+                }
+                ModOutput.WriteVersion(modDirectory, manifest, other, manifest.Versions);
+                manifest.Versions++;
+            }
+            catch (Exception e)
+            {
+                Log($"  random textures: version {v + 1} could not be made ({e.Message})");
+            }
+        }
+        if (manifest.Versions > 1)
+            Log($"  random textures: {manifest.Versions} versions written");
         WriteModuleImage(vrmPath, manifest, game, modDirectory, ids, reuseIds);
         Log($"  done: module {manifest.ModuleId}, object set {manifest.ObjectSetName}, " +
             $"{result.MappedBones} bones retargeted, {result.OsageChains} physics chains, lip sync {(result.LipSync ? "on" : "off")}");
@@ -573,20 +598,20 @@ public static class Program
         }
     }
 
-    /// <summary>One picture per texture folder (at random where a folder holds several).</summary>
-    private static Dictionary<int, TextureChoice> PickTextures(string vrmPath, VrmModel model, AvatarSettings settings)
+    /// <summary>The texture combinations to build (none when the texture folders offer no choice).</summary>
+    private static List<Dictionary<int, TextureChoice>> TextureCombinations(string vrmPath, VrmModel model, AvatarSettings settings)
     {
         try
         {
             int created = TextureVariants.Prepare(vrmPath, model); // folders of textures new to the model
             if (created > 0)
                 Log($"  {created} new texture folder(s) in {Path.GetFileName(TextureVariants.FolderFor(vrmPath))}\\");
-            return TextureVariants.Choose(vrmPath, model, settings.Materials, Random.Shared, m => Log("  " + m));
+            return TextureVariants.Combinations(vrmPath, model, settings.Materials, Random.Shared, m => Log("  " + m));
         }
         catch (Exception e)
         {
             Log($"  texture folders could not be read ({e.Message}); the model's own textures are used");
-            return new Dictionary<int, TextureChoice>();
+            return new List<Dictionary<int, TextureChoice>>();
         }
     }
 
@@ -598,11 +623,8 @@ public static class Program
             var hash = sha.ComputeHash(stream);
             string png = ModuleImage.PngPathFor(vrmPath);
             string image = File.Exists(png) ? System.Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(png))) : "-";
-            // Texture folders: any change converts again; folders with several pictures convert
-            // at every start, for a new random pick.
-            var (textures, random) = TextureVariants.Scan(vrmPath);
-            if (random)
-                textures += "|" + Guid.NewGuid().ToString("N");
+            // Texture folders: any change converts again (the random picks happen in the game).
+            var (textures, _) = TextureVariants.Scan(vrmPath);
             return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}|{image}|{textures}";
         }
     }

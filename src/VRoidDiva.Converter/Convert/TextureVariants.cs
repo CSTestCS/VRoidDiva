@@ -100,6 +100,89 @@ public static class TextureVariants
         return (System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))), random);
     }
 
+    /// <summary>Most versions of one avatar built for random textures (each is a full object set file).</summary>
+    public const int MaxVersions = 6;
+
+    /// <summary>
+    /// Texture combinations to build: every combination when there are at most MaxVersions,
+    /// otherwise MaxVersions different random ones. The first is the one the avatar shows when
+    /// VRoidDiva.dll cannot switch versions. Empty when no folder offers a choice.
+    /// </summary>
+    public static List<Dictionary<int, TextureChoice>> Combinations(string vrmPath, VrmModel model, MaterialSettings materials,
+        Random random, Action<string> log)
+    {
+        var options = Candidates(vrmPath, model, materials);
+        var result = new List<Dictionary<int, TextureChoice>>();
+        if (options.Count == 0)
+            return result;
+
+        var images = options.Keys.OrderBy(x => x).ToList();
+        long total = images.Aggregate(1L, (n, i) => Math.Min(n * options[i].Count, 1_000_000));
+        if (total <= MaxVersions)
+        {
+            var indices = new int[images.Count];
+            for (long c = 0; c < total; c++)
+            {
+                result.Add(images.Select((img, k) => options[img][indices[k]]).ToDictionary(x => x.Image));
+                for (int k = 0; k < indices.Length && ++indices[k] == options[images[k]].Count; k++)
+                    indices[k] = 0;
+            }
+            // A random first version, so that it changes when the switching is unavailable.
+            int first = random.Next(result.Count);
+            (result[0], result[first]) = (result[first], result[0]);
+        }
+        else
+        {
+            var seen = new HashSet<string>();
+            for (int attempt = 0; attempt < 200 && result.Count < MaxVersions; attempt++)
+            {
+                var pick = images.Select(img => options[img][random.Next(options[img].Count)]).ToList();
+                if (seen.Add(string.Join("|", pick.Select(x => x.File))))
+                    result.Add(pick.ToDictionary(x => x.Image));
+            }
+        }
+
+        foreach (var (img, list) in options.Where(x => x.Value.Count > 1).Select(x => (x.Key, x.Value)))
+            log?.Invoke($"texture {list[0].Key}: {list.Count} pictures ({string.Join(", ", list.Select(x => Path.GetFileName(x.File)))})");
+        if (result.Count > 1)
+            log?.Invoke($"random textures: {result.Count} versions of the avatar " +
+                        $"({(total <= MaxVersions ? "every combination" : $"{result.Count} of {total} combinations, picked at random")}); " +
+                        "one is picked each time the game loads the avatar");
+        return result;
+    }
+
+    /// <summary>Every picture of every folder that changes something, with its settings.</summary>
+    private static Dictionary<int, List<TextureChoice>> Candidates(string vrmPath, VrmModel model, MaterialSettings materials)
+    {
+        var options = new Dictionary<int, List<TextureChoice>>();
+        string root = FolderFor(vrmPath);
+        foreach (var (image, key) in TexturesOf(model))
+        {
+            var pictures = Pictures(Path.Combine(root, FolderName(key)));
+            if (pictures.Count == 0)
+                continue;
+            var list = new List<TextureChoice>();
+            foreach (string file in pictures)
+            {
+                string settingsFile = Path.ChangeExtension(file, ".txt");
+                byte[] data = File.ReadAllBytes(file);
+                bool hasSettings = File.Exists(settingsFile);
+                if (pictures.Count == 1 && !hasSettings && data.AsSpan().SequenceEqual(model.Document.GetImage(image).Data))
+                    break;
+                MaterialLook look = null;
+                if (hasSettings)
+                {
+                    look = materials.For(key).Clone();
+                    look.ApplyText(File.ReadAllLines(settingsFile));
+                }
+                list.Add(new TextureChoice { Image = image, Key = key, File = file, Data = data, Look = look });
+            }
+            if (list.Count > 0)
+                options[image] = list;
+        }
+        return options;
+    }
+
     /// <summary>
     /// Picks a picture per texture folder. A folder holding only the model's own texture, unchanged
     /// and without a .txt, needs nothing (the model's texture is used as it is).

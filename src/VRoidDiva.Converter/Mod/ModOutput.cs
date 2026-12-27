@@ -33,6 +33,8 @@ public sealed class AvatarManifest
     public int CostumeId { get; set; }
     public string ObjectSetName { get; set; }
     public uint ObjectSetId { get; set; }
+    /// <summary>Versions of the object set file (random textures): 1 = none besides the file itself.</summary>
+    public int Versions { get; set; } = 1;
     public List<NamedId> Objects { get; set; } = new();
     public List<NamedId> Textures { get; set; } = new();
     public List<string> Files { get; set; } = new(); // relative to the mod folder
@@ -78,7 +80,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 25; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline; 20: skirt baseline from any module; 21: physics node limit; 22: stock slots keep alpha; 23: auto cutout, transparent sub-meshes; 24: opacity from the model; 25: breast collisions, draped ties, skirt follow
+    public const int ManifestVersion = 26; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline; 20: skirt baseline from any module; 21: physics node limit; 22: stock slots keep alpha; 23: auto cutout, transparent sub-meshes; 24: opacity from the model; 25: breast collisions, draped ties, skirt follow; 26: signed faces, texture versions in the game
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -233,6 +235,32 @@ public static class ModOutput
         manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
     }
 
+    /// <summary>
+    /// Another version of the avatar's object set file, with other textures: same file names
+    /// inside, so VRoidDiva.dll can hand it to the game in place of the file itself.
+    /// </summary>
+    public static string WriteVersion(string modDirectory, AvatarManifest manifest, ConvertResult result, int version)
+    {
+        string baseName = manifest.ObjectSetName.ToLowerInvariant();
+        var objectSet = result.ObjectSet;
+        objectSet.Format = BinaryFormat.FT;
+        objectSet.TextureSet.Format = BinaryFormat.FT;
+        var objStream = new MemoryStream();
+        objectSet.Save(objStream, null, null, null, true);
+        var texStream = new MemoryStream();
+        objectSet.TextureSet.Save(texStream, true);
+        string relative = VersionPath(manifest, version);
+        WriteFarc(Path.Combine(modDirectory, relative), ($"{baseName}_obj.bin", objStream), ($"{baseName}_tex.bin", texStream));
+        manifest.Files.Add(relative);
+        return relative;
+    }
+
+    public static string VersionPath(AvatarManifest manifest, int version) =>
+        $"rom/objset/{manifest.ObjectSetName.ToLowerInvariant()}.vrdv{version}.farc";
+
+    /// <summary>The list VroidDiva.dll reads: object set files with versions, and how many.</summary>
+    public const string VersionListName = "texture_versions.txt";
+
     public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
 
     public const uint MorphMagic = 0x4D445256; // "VRDM"
@@ -363,6 +391,15 @@ public static class ModOutput
     public static List<string> WriteShared(string modDirectory, IReadOnlyList<AvatarManifest> manifests)
     {
         var written = new List<string>();
+
+        // Random textures: the object set files that have versions (read by VRoidDiva.dll).
+        {
+            var lines = manifests.Where(x => x.Versions > 1)
+                .Select(x => $"{x.ObjectSetName.ToLowerInvariant()}.farc {x.Versions}").ToList();
+            File.WriteAllLines(Path.Combine(modDirectory, VersionListName),
+                new[] { "# object set file, number of versions (written by VRoidDiva; do not edit)" }.Concat(lines));
+        }
+
         if (manifests.Count == 0)
             return written;
 

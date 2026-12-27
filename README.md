@@ -106,14 +106,17 @@ avatars\Sakura\Body_00_CLOTH\Body_00_CLOTH.png
 avatars\Sakura\Hair_00\Hair_00.png
 ```
 
-Put more pictures (PNG or JPG) into a texture's folder. Each time the game starts, one picture
-is picked at random from every folder that holds more than one. A picture is laid on the model
+Put more pictures (PNG or JPG) into a texture's folder. VRoidDiva then builds versions of the
+avatar with the different pictures (every combination, or 6 different random ones when there
+are more), and each time the game loads the avatar (a song, the module screen) VRoidDiva.dll
+picks one of them at random. Performers wearing the same module at the same moment share the
+version, because the game loads the avatar once for all of them. A picture is laid on the model
 the same way as the texture it sits with, so draw it over that texture as a template. To give a
 picture its own material settings, put a `.txt` with the same name next to it
 (`Body_00_CLOTH_red.txt` next to `Body_00_CLOTH_red.png`). It takes the same lines as the
 material settings file, e.g. `gloss = 0.4` or `opacity = 0.8`, and anything it leaves out
-comes from the material settings file. Avatars with such folders are converted again at every
-start, which adds a few seconds per avatar.
+comes from the material settings file. Adding or changing a picture converts the avatar again
+once, at the next start; each picked version is noted in `VRoidDiva-runtime.log`.
 
 ## What it does
 
