@@ -277,9 +277,14 @@ public class BodyCollisionTests
             Assert.All(p.Nodes, n => Assert.True(n.Radius >= 0.025f * result.Scale - 1e-5f));
         }
 
-        // Breasts get a collision sphere, which a chain hanging over the chest collides with.
+        // Breasts get a collision sphere, which a chain hanging over the chest collides with,
+        // but never the breasts themselves (their chains are limited by their swing range instead).
         if (result.BustSpheres.Count > 0)
         {
+            var spheres = result.BustSpheres.Select(b => b.Radius).ToList();
+            var bustChains = result.SkinParameters.Parameters.Where(p => p.Nodes.Count > 0 && p.Nodes.All(n => n.HingeYMax == 15)).ToList();
+            Assert.NotEmpty(bustChains);
+            Assert.All(bustChains, p => Assert.DoesNotContain(p.Collisions, c => spheres.Any(r => MathF.Abs(r - c.Radius) < 1e-4f)));
             Assert.All(result.BustSpheres, b => Assert.InRange(b.Radius, 0.01f, 0.2f));
             var bustRadii = result.BustSpheres.Select(b => b.Radius).ToList();
             mOutput.WriteLine($"chains colliding with the breasts: {result.SkinParameters.Parameters.Count(p => p.Collisions.Any(c => bustRadii.Any(r => MathF.Abs(r - c.Radius) < 1e-4f)))}");

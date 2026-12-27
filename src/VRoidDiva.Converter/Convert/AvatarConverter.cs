@@ -882,6 +882,7 @@ public sealed class AvatarConverter
         public float Radius;
         public bool Capsule;
         public bool FromVrm;
+        public SpringChain Source; // a breast sphere: the breast chain it was fitted to
     }
 
     private readonly Dictionary<SpringChain, List<Shape>> mChainShapes = new();
@@ -923,7 +924,9 @@ public sealed class AvatarConverter
         // chest bones and leave them out).
         if (kind is ChainType.Other or ChainType.Hair)
         {
-            foreach (var bust in BustShapes())
+            // Never a chain's own breast (a breast never collides with itself).
+            var own = chain.Joints.Select(j => j.Node).ToHashSet();
+            foreach (var bust in BustShapes().Where(b => !b.Source.Joints.Any(j => own.Contains(j.Node))))
                 shapes.Add(new Shape { Owner = bust.Owner, A = bust.A, B = bust.B, Radius = bust.Radius * size, Capsule = false });
         }
 
@@ -972,7 +975,8 @@ public sealed class AvatarConverter
             float radius = distances[(int)(distances.Count * 0.8f)];
             mBustShapes.Add(new Shape
             {
-                Owner = NearestEx(mModel.Nodes[chain.Joints[0].Node].Parent).Name, A = center, B = center, Radius = radius
+                Owner = NearestEx(mModel.Nodes[chain.Joints[0].Node].Parent).Name, A = center, B = center, Radius = radius,
+                Source = chain
             });
         }
         mResult.BustSpheres = mBustShapes.Select(x => (x.A, x.Radius * mOptions.Physics.CollisionSize)).ToList();
