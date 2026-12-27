@@ -62,7 +62,8 @@ with "Module images:".
 Material settings (per texture)
 -------------------------------
 The first conversion also writes MyAvatar.materials.txt next to MyAvatar.vrm, with
-one section per texture of the model, for example:
+one section per texture of the model. Gloss, sharpness and opacity start out matching
+the model's own materials (delete the file to have it written again), for example:
 
     [Body_00_CLOTH]
     shader = auto        auto, skin, cloth, hair or item

@@ -1619,7 +1619,7 @@ public sealed class AvatarConverter
             summary.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}" +
                 $" {(finished.AlphaTexture || finished.AlphaMaterial ? "blend" : finished.PunchThrough ? "cutout" : "opaque")}" +
-                $"{(look.Transparency != "auto" ? " (set)" : "")}{(look.Opacity < 1 ? $" opacity {look.Opacity:0.##}" : "")}"));
+                $"{(look.Transparency != "auto" ? " (set)" : "")}{(finished.AlphaMaterial ? $" opacity {finished.Diffuse.W:0.##}" : "")}"));
         }
 
         if (stockMaterials.Count > 0)
@@ -1856,7 +1856,7 @@ public sealed class AvatarConverter
         if (source.AlphaMode != AlphaMode.Blend)
             return source.AlphaMode;
         if (source.BaseColorImage < 0)
-            return source.BaseColor.W < 0.98f ? AlphaMode.Blend : AlphaMode.Mask;
+            return AlphaMode.Mask;
         if (!mAutoAlpha.TryGetValue(source.BaseColorImage, out var mode))
         {
             var image = RgbaImage.Decode(mModel.Document.GetImage(source.BaseColorImage).Data);
@@ -1867,7 +1867,7 @@ public sealed class AvatarConverter
                 $"  {MaterialSettings.KeyFor(mModel, source)}: blended in the model, {share * 100:0}% partly see-through → " +
                 $"{(mode == AlphaMode.Blend ? "blend" : "cutout")}"));
         }
-        return source.BaseColor.W < 0.98f ? AlphaMode.Blend : mode;
+        return mode;
     }
 
     private readonly Dictionary<int, AlphaMode> mAutoAlpha = new();
@@ -1888,14 +1888,16 @@ public sealed class AvatarConverter
             "blend" => AlphaMode.Blend,
             _ => AutoAlphaMode(source)
         };
-        if (look.Opacity < 1 && alphaMode == AlphaMode.Mask)
+        // Opacity: the setting when the file gives one, otherwise the model's base colour alpha.
+        float opacity = look.OpacitySet ? look.Opacity : Math.Clamp(source.BaseColor.W, 0, 1);
+        if (opacity < 1 && alphaMode == AlphaMode.Mask)
             alphaMode = AlphaMode.Blend;
 
         var material = new Material
         {
             Name = Truncate(source.Name, 63),
             ShaderName = shader,
-            Diffuse = new Vector4(1, 1, 1, source.BaseColor.W),
+            Diffuse = Vector4.One,
             Ambient = Vector4.One,
             Specular = new Vector4(0, 0, 0, 1),
             Emission = new Vector4(0, 0, 0, 1),
@@ -1907,7 +1909,7 @@ public sealed class AvatarConverter
 
         if (source.BaseColorImage >= 0)
         {
-            var tint = source.BaseColor;
+            var tint = new Vector4(source.BaseColor.X, source.BaseColor.Y, source.BaseColor.Z, 1); // alpha: opacity below
             // The cache key tells transparency apart too: an opaque setting drops the texture's alpha.
             var cacheTint = new Vector4(tint.X, tint.Y, tint.Z, alphaMode == AlphaMode.Opaque ? -1 - tint.W : tint.W);
             if (!cache.TryGetValue((source.BaseColorImage, cacheTint), out var texture))
@@ -1949,7 +1951,7 @@ public sealed class AvatarConverter
         }
         else
         {
-            material.Diffuse = source.BaseColor;
+            material.Diffuse = new Vector4(source.BaseColor.X, source.BaseColor.Y, source.BaseColor.Z, 1);
         }
 
         switch (alphaMode)
@@ -1965,14 +1967,14 @@ public sealed class AvatarConverter
         }
 
         // Opacity below 1: the whole material is see-through.
-        if (look.Opacity < 1)
+        if (opacity < 1)
         {
             material.AlphaMaterial = true;
             material.PunchThrough = false;
             material.SrcBlendFactor = BlendFactor.SrcAlpha;
             material.DstBlendFactor = BlendFactor.InverseSrcAlpha;
             var d = material.Diffuse;
-            material.Diffuse = new Vector4(d.X, d.Y, d.Z, d.W * look.Opacity);
+            material.Diffuse = new Vector4(d.X, d.Y, d.Z, d.W * opacity);
         }
 
         material.SortMaterialTextures();

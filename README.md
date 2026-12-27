@@ -59,7 +59,10 @@ one with the same shape, looks sharpest.
 ### Material settings (per texture)
 
 The first time a model is converted, VRoidDiva writes `Sakura.materials.txt` next to it,
-with one section per texture of the model:
+with one section per texture of the model. Its values start out matching the model's own
+materials: gloss and sharpness from the shine VRoid gives a material (its matcap texture) or
+from roughness and metalness, and opacity from the material's colour. Delete the file to have
+it written again from the model:
 
 ```
 [Body_00_CLOTH]

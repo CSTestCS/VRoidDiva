@@ -381,12 +381,17 @@ public class ConverterTests
             var keys = model.Materials.Select(x => MaterialSettings.KeyFor(model, x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             Assert.Equal(keys.Count, defaults.Looks.Count);
 
-            // The written defaults give the same materials as no file at all.
+            // The written values are tuned to the model, and the conversion uses them.
             var game = SyntheticGame.Create();
             var plain = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64 }).Convert();
             var withFile = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8003", MaxTextureSize = 64, Materials = defaults }).Convert();
-            Assert.Equal(plain.Body.Materials.Select(x => (x.ShaderName, x.Specular, x.Shininess, x.Diffuse)),
-                withFile.Body.Materials.Select(x => (x.ShaderName, x.Specular, x.Shininess, x.Diffuse)));
+            var tunedGloss = withFile.Body.Materials.Select(x => x.Specular.X).ToHashSet();
+            foreach (var material in model.Materials.Where(m => m.BaseColorImage >= 0))
+            {
+                var look = defaults.For(MaterialSettings.KeyFor(model, material));
+                Assert.Contains(tunedGloss, g => MathF.Abs(g - look.Gloss) < 1e-4f);
+            }
+            Assert.Equal(plain.Body.Materials.Select(x => x.ShaderName), withFile.Body.Materials.Select(x => x.ShaderName));
 
             // Edit the first texture's section: matte, darker, hair shader.
             string key = keys[0];
@@ -405,7 +410,7 @@ public class ConverterTests
                 .Select(x => x.m.Name).ToHashSet();
             foreach (var material in result.Body.Materials)
             {
-                var before = plain.Body.Materials.Single(x => x.Name == material.Name);
+                var before = withFile.Body.Materials.Single(x => x.Name == material.Name);
                 if (affected.Contains(material.Name))
                 {
                     Assert.Equal("HAIR", material.ShaderName);

@@ -32,6 +32,13 @@ public sealed class VrmMaterial
     public AlphaMode AlphaMode;
     public float AlphaCutoff = 0.5f;
     public bool DoubleSided;
+
+    // Shine, for tuning the material settings: toon (MToon/unlit) materials shine through their
+    // matcap texture; standard glTF materials through roughness and metalness.
+    public bool IsToon;
+    public int MatcapImage = -1;
+    public Vector3 MatcapFactor = Vector3.One;
+    public float Metallic = 1, Roughness = 1; // glTF defaults
 }
 
 /// <summary>A triangle list in rest-pose world space with up to 4 influences per vertex.</summary>
@@ -254,6 +261,8 @@ public sealed class VrmModel
 
             if (json["pbrMetallicRoughness"] is JsonObject pbr)
             {
+                material.Metallic = pbr["metallicFactor"]?.GetValue<float>() ?? 1;
+                material.Roughness = pbr["roughnessFactor"]?.GetValue<float>() ?? 1;
                 if (pbr["baseColorFactor"] is JsonArray factor)
                 {
                     material.BaseColor = new Vector4(factor[0]!.GetValue<float>(), factor[1]!.GetValue<float>(),
@@ -263,6 +272,30 @@ public sealed class VrmModel
                 int? texture = pbr["baseColorTexture"]?["index"]?.GetValue<int>();
                 if (texture is >= 0 && texture < textures.Count)
                     material.BaseColorImage = textures[texture.Value]?["source"]?.GetValue<int>() ?? -1;
+            }
+
+            var extensions = json["extensions"] as JsonObject;
+            if (extensions?["KHR_materials_unlit"] != null)
+                material.IsToon = true;
+            if (extensions?["VRMC_materials_mtoon"] is JsonObject mtoon)
+            {
+                material.IsToon = true;
+                if (mtoon["matcapFactor"] is JsonArray mc && mc.Count >= 3)
+                    material.MatcapFactor = new Vector3(mc[0]!.GetValue<float>(), mc[1]!.GetValue<float>(), mc[2]!.GetValue<float>());
+                int? matcap = mtoon["matcapTexture"]?["index"]?.GetValue<int>();
+                if (matcap is >= 0 && matcap < textures.Count)
+                    material.MatcapImage = textures[matcap.Value]?["source"]?.GetValue<int>() ?? -1;
+            }
+
+            // VRM 0.x: MToon settings live in the VRM extension, matched by material name.
+            var vrm0 = (Document.Json["extensions"]?["VRM"]?["materialProperties"] as JsonArray)?
+                .OfType<JsonObject>().FirstOrDefault(x => x["name"]?.GetValue<string>() == material.Name);
+            if (vrm0 != null && (vrm0["shader"]?.GetValue<string>() ?? "").Contains("MToon", StringComparison.OrdinalIgnoreCase))
+            {
+                material.IsToon = true;
+                int? sphere = vrm0["textureProperties"]?["_SphereAdd"]?.GetValue<int>();
+                if (sphere is >= 0 && sphere < textures.Count)
+                    material.MatcapImage = textures[sphere.Value]?["source"]?.GetValue<int>() ?? -1;
             }
 
             Materials.Add(material);

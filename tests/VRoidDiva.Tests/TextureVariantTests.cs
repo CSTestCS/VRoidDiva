@@ -213,3 +213,45 @@ public class StockMaterialTests
         Assert.True(finished.PunchThrough);
     }
 }
+
+public class TunedMaterialTests
+{
+    private readonly Xunit.Abstractions.ITestOutputHelper mOutput;
+    public TunedMaterialTests(Xunit.Abstractions.ITestOutputHelper output) => mOutput = output;
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void NewMaterialSettingsMatchTheModel(string sample)
+    {
+        var model = VRoidDiva.Vrm.VrmModel.Load(Samples.PathOf(sample));
+        string path = Path.Combine(Path.GetTempPath(), "vroiddiva-tuned-" + Guid.NewGuid().ToString("N") + ".materials.txt");
+        try
+        {
+            Assert.True(VRoidDiva.Convert.MaterialSettings.WriteMissing(path, model));
+            mOutput.WriteLine(File.ReadAllText(path));
+            var settings = VRoidDiva.Convert.MaterialSettings.Load(path);
+            foreach (var material in model.Materials)
+            {
+                var look = settings.For(VRoidDiva.Convert.MaterialSettings.KeyFor(model, material));
+                Assert.InRange(look.Gloss, 0, 1);
+                Assert.InRange(look.Opacity, 0, 1);
+                Assert.True(look.OpacitySet);
+            }
+
+            // A material without shine (black or no matcap, rough) keeps the plain default.
+            foreach (var material in model.Materials.Where(m => m.IsToon && m.MatcapImage < 0))
+            {
+                string shader = VRoidDiva.Convert.MaterialSettings.AutoShader(material.Name);
+                Assert.Equal(VRoidDiva.Convert.MaterialLook.DefaultGloss(shader),
+                    VRoidDiva.Convert.MaterialLook.FromModel(model, material, shader).Gloss, 2);
+            }
+            // See-through base colours become the opacity.
+            foreach (var material in model.Materials.Where(m => m.BaseColor.W < 0.99f))
+                Assert.Equal(material.BaseColor.W, VRoidDiva.Convert.MaterialLook.FromModel(model, material, "CLOTH").Opacity, 2);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+}

@@ -13,6 +13,7 @@ public sealed class MaterialLook
     public float Brightness = 1;   // multiplies the texture colour
     public string Transparency = "auto"; // auto (as the VRM says), opaque, cutout, blend
     public float Opacity = 1;      // 1 = solid; below 1 the whole material is see-through (blend)
+    public bool OpacitySet;        // false: the model's own opacity (base colour alpha) is used
 
     public static readonly string[] Shaders = { "auto", "skin", "cloth", "hair", "item" };
     public static readonly string[] Transparencies = { "auto", "opaque", "cutout", "blend" };
@@ -47,7 +48,10 @@ public sealed class MaterialLook
                 return true;
             case "opacity":
                 if (number)
+                {
                     Opacity = Math.Clamp(f, 0, 1);
+                    OpacitySet = true;
+                }
                 return true;
         }
         return false;
@@ -78,8 +82,65 @@ public sealed class MaterialLook
         _ => 0.1f
     };
 
+    /// <summary>
+    /// Settings matching what the model's own material does, for a new settings file: highlight
+    /// strength and size from the matcap texture (toon materials, VRoid's) or from roughness and
+    /// metalness (standard materials), and opacity from the base colour's alpha.
+    /// </summary>
+    public static MaterialLook FromModel(VrmModel model, VrmMaterial material, string shader)
+    {
+        var look = new MaterialLook { Gloss = DefaultGloss(shader), Opacity = Math.Clamp(material.BaseColor.W, 0, 1) };
+        if (material.IsToon)
+        {
+            if (material.MatcapImage >= 0)
+            {
+                var (mean, max) = MatcapBrightness(model, material.MatcapImage);
+                var f = material.MatcapFactor;
+                float factor = Math.Clamp(0.2126f * f.X + 0.7152f * f.Y + 0.0722f * f.Z, 0, 1);
+                float shine = Math.Clamp(factor * (0.5f * max + 2 * mean), 0, 1);
+                look.Gloss = Math.Clamp(look.Gloss + 0.5f * shine, 0, 1);
+                if (max > 0.05f)
+                    look.Sharpness = Math.Clamp(1 - 2 * mean / max, 0.2f, 0.9f);
+            }
+        }
+        else
+        {
+            float smooth = 1 - Math.Clamp(material.Roughness, 0, 1);
+            float metal = Math.Clamp(material.Metallic, 0, 1);
+            look.Gloss = Math.Clamp(0.05f + 0.6f * smooth + 0.25f * metal * smooth, 0, 0.8f);
+            look.Sharpness = Math.Clamp(smooth, 0.1f, 0.9f);
+        }
+
+        look.Gloss = MathF.Round(look.Gloss, 2);
+        look.Sharpness = MathF.Round(look.Sharpness, 2);
+        look.Opacity = MathF.Round(look.Opacity, 2);
+        return look;
+    }
+
+    private static (float Mean, float Max) MatcapBrightness(VrmModel model, int image)
+    {
+        try
+        {
+            var pixels = RgbaImage.Decode(model.Document.GetImage(image).Data).Pixels;
+            double sum = 0;
+            int max = 0, count = 0;
+            for (int i = 0; i + 2 < pixels.Length; i += 4)
+            {
+                int v = pixels[i] + pixels[i + 1] + pixels[i + 2];
+                sum += v;
+                max = Math.Max(max, v);
+                count++;
+            }
+            return count == 0 ? (0, 0) : ((float)(sum / count / 765), max / 765f);
+        }
+        catch
+        {
+            return (0, 0);
+        }
+    }
+
     public string Canonical() => string.Create(CultureInfo.InvariantCulture,
-        $"{Shader},{Gloss:0.###},{Sharpness:0.###},{Brightness:0.###},{Transparency},{Opacity:0.###}");
+        $"{Shader},{Gloss:0.###},{Sharpness:0.###},{Brightness:0.###},{Transparency},{(OpacitySet ? Opacity.ToString("0.###", CultureInfo.InvariantCulture) : "model")}");
 }
 
 /// <summary>
@@ -164,18 +225,19 @@ public sealed class MaterialSettings
     public static bool WriteMissing(string path, VrmModel model)
     {
         var existing = Load(path);
-        var sections = new List<(string Key, List<string> Materials, string Shader)>();
+        var sections = new List<(string Key, List<string> Materials, string Shader, List<VrmMaterial> Sources)>();
         foreach (var material in model.Materials)
         {
             string key = KeyFor(model, material);
             var section = sections.FirstOrDefault(x => x.Key.Equals(key, StringComparison.OrdinalIgnoreCase));
             if (section.Key == null)
             {
-                section = (key, new List<string>(), AutoShader(material.Name));
+                section = (key, new List<string>(), AutoShader(material.Name), new List<VrmMaterial>());
                 sections.Add(section);
             }
 
             section.Materials.Add(material.Name);
+            section.Sources.Add(material);
         }
 
         var missing = sections.Where(x => !existing.Looks.ContainsKey(x.Key)).ToList();
@@ -186,6 +248,7 @@ public sealed class MaterialSettings
         if (!File.Exists(path))
         {
             text.AppendLine($"# Material settings for {Path.GetFileNameWithoutExtension(path).Replace(".materials", "")}.vrm, one section per texture.");
+            text.AppendLine("# The values start out matching the model's own materials (shine and opacity).");
             text.AppendLine("# Change the values, save this file and start the game: the avatar is converted again.");
             text.AppendLine("#");
             text.AppendLine("#   shader     = auto, skin, cloth, hair or item (auto picks skin or cloth from the material name)");
@@ -198,17 +261,22 @@ public sealed class MaterialSettings
             text.AppendLine("# Delete a section (or this file) to go back to the defaults.");
         }
 
-        foreach (var (key, materials, shader) in missing)
+        foreach (var (key, materials, shader, sources) in missing)
         {
+            // A texture shared by several materials: the shiniest one's highlight, and the most
+            // solid one's opacity (one setting applies to them all).
+            var looks = sources.Select(m => MaterialLook.FromModel(model, m, shader)).ToList();
+            var tuned = looks.OrderByDescending(x => x.Gloss).First().Clone();
+            tuned.Opacity = looks.Max(x => x.Opacity);
             text.AppendLine();
             text.AppendLine($"[{key}]");
             text.AppendLine($"# used by: {string.Join(", ", materials)} (auto shader: {shader.ToLowerInvariant()})");
             text.AppendLine("shader = auto");
-            text.AppendLine(string.Create(CultureInfo.InvariantCulture, $"gloss = {MaterialLook.DefaultGloss(shader):0.###}"));
-            text.AppendLine("sharpness = 0.5");
+            text.AppendLine(string.Create(CultureInfo.InvariantCulture, $"gloss = {tuned.Gloss:0.##}"));
+            text.AppendLine(string.Create(CultureInfo.InvariantCulture, $"sharpness = {tuned.Sharpness:0.##}"));
             text.AppendLine("brightness = 1");
             text.AppendLine("transparency = auto");
-            text.AppendLine("opacity = 1");
+            text.AppendLine(string.Create(CultureInfo.InvariantCulture, $"opacity = {tuned.Opacity:0.##}"));
         }
 
         File.AppendAllText(path, text.ToString(), new UTF8Encoding(false));
