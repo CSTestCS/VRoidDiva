@@ -346,13 +346,13 @@ public class ConverterTests
         var doubled = Run(2);
 
         var radii = model.SpringChains.SelectMany(x => x.Colliders).Select(x => x.Radius * result.Scale).Distinct().ToList();
-        var fitted = result.BodyCapsules.Select(x => x.Radius).ToList();
+        var fitted = result.BodyCapsules.Select(x => x.Radius).Concat(result.BustSpheres.Select(x => x.Radius)).ToList();
         foreach (var parameter in result.SkinParameters.Parameters)
         {
             Assert.InRange(parameter.Collisions.Count, 0, 12);
             foreach (var collision in parameter.Collisions)
             {
-                // Each collision is one of the VRM's colliders (same size) or a fitted hips/leg capsule.
+                // Each collision is one of the VRM's colliders (same size), a fitted hips/leg capsule or a breast.
                 Assert.True(radii.Any(r => MathF.Abs(r - collision.Radius) < 1e-4f) || fitted.Any(r => MathF.Abs(r - collision.Radius) < 1e-4f),
                     $"{parameter.Name}: collision of radius {collision.Radius} is not one of the avatar's");
                 Assert.True(collision.Type is 1u or 2u);

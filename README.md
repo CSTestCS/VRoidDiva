@@ -92,8 +92,8 @@ get their own section with the defaults.
 
 The game cannot handle more than about 200 physics nodes per avatar: past that, hair and skirts
 stretch to the floor, the model can disappear and the game can crash. Avatars with more are
-converted with their longest hair and skirt chains shortened (the log says when); the tips of
-those chains then move with the rest of the chain instead of swinging on their own.
+converted with fewer, longer segments in their longest hair and skirt chains (the log says
+when): they still swing to their tips, a little less smoothly.
 
 ### Texture folders (random textures)
 

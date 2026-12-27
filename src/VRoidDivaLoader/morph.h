@@ -5,6 +5,11 @@
 #ifndef VRD_MORPH_H
 #define VRD_MORPH_H
 
+/* A wink: one eye at least this closed, and this much more closed than the other. */
+#define VRD_WINK_CLOSED 0.9f
+#define VRD_WINK_GAP 0.5f
+
+
 #include <stddef.h>
 #include <stdint.h>
 

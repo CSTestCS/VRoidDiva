@@ -943,6 +943,17 @@ void vrd_face_update(vrd_face *face, const vrd_avatar *avatar, const vrd_pose *p
      * Expressions. A smile with closed eyes is "happy" (VRoid's happy closes the eyes itself, so the
      * blink gives way to it); a smile with open eyes is "relaxed".
      */
+    /*
+     * Winks: the game's two eyelids rarely match exactly, and following each one made the avatar
+     * look lazy-eyed. Both eyes close together, unless one is (nearly) shut while the other is
+     * clearly open.
+     */
+    {
+        float hi = blink_l > blink_r ? blink_l : blink_r, lo = blink_l < blink_r ? blink_l : blink_r;
+        if (!(hi >= VRD_WINK_CLOSED && hi - lo >= VRD_WINK_GAP))
+            blink_l = blink_r = (blink_l + blink_r) * 0.5f;
+    }
+
     closed = blink_l < blink_r ? blink_l : blink_r;
     if (has(avatar, VRD_HAPPY))
     {

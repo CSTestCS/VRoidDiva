@@ -387,6 +387,12 @@ static void test_face(void)
     RUN(20);
     CHECK(face.weights[VRD_BLINK_L] > 0.9f && face.weights[VRD_BLINK] < 0.05f && face.weights[VRD_BLINK_R] < 0.05f);
 
+    /* One eye half closed, the other open: no lazy eye, both eyes ease a little instead. */
+    bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0.35f);
+    RUN(20);
+    CHECK(face.weights[VRD_BLINK_L] < 0.05f && face.weights[VRD_BLINK_R] < 0.05f);
+    CHECK(face.weights[VRD_BLINK] > 0.1f && face.weights[VRD_BLINK] < 0.5f);
+
     /* Eyes open, then closed by the rims and lashes only (no lid rotation): a blink. */
     bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0);
     RUN(20);

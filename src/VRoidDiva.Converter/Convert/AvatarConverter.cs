@@ -117,6 +117,7 @@ public sealed class ConvertResult
     public List<List<Vector3>> SkirtRest = new();
     public List<List<(Vector3 A, Vector3 B, float Radius)>> SkirtShapes = new(); // per SkirtRest chain
     public List<(Vector3 A, Vector3 B, float Radius)> BodyCapsules = new();
+    public List<(Vector3 Center, float Radius)> BustSpheres = new(); // collisions fitted to the breasts
     public int DrapedSegments;
 }
 
@@ -675,7 +676,7 @@ public sealed class AvatarConverter
         while (cap > 1 && counts.Sum(c => Math.Min(c, cap)) > mOptions.MaxPhysicsNodes)
             cap--;
         mLog($"Physics: {total} physics nodes is more than the game handles ({mOptions.MaxPhysicsNodes}); " +
-             $"chains longer than {cap} nodes are shortened ({counts.Sum(c => Math.Min(c, cap))} nodes kept)");
+             $"chains longer than {cap} nodes get {cap} longer segments ({counts.Sum(c => Math.Min(c, cap))} nodes kept)");
         return cap;
     }
 
@@ -686,8 +687,8 @@ public sealed class AvatarConverter
         var used = new HashSet<int>(mExByNode.Keys);
 
         // The game breaks on objects with too many physics nodes (hair and skirts stretching to
-        // the floor, the model missing, crashes): the longest chains are shortened until the
-        // total fits. Their last segments then move with the last node that is kept.
+        // the floor, the model missing, crashes): the longest chains get fewer, longer segments
+        // until the total fits.
         int cap = PhysicsNodeCap(used);
 
         foreach (var chain in mModel.SpringChains)
@@ -713,7 +714,14 @@ public sealed class AvatarConverter
             if (filtered.Count == 0)
                 continue;
             if (filtered.Count > cap)
-                filtered = filtered.Take(cap).ToList();
+            {
+                // Evenly spaced joints along the whole chain (first and last kept), so it still
+                // swings to its tip; the mesh of a dropped joint moves with the joint above it.
+                var all = filtered;
+                filtered = Enumerable.Range(0, cap)
+                    .Select(i => all[cap == 1 ? 0 : (int)MathF.Round(i * (all.Count - 1) / (float)(cap - 1))])
+                    .Distinct().ToList();
+            }
 
             var parent = NearestEx(mModel.Nodes[filtered[0].Node].Parent);
             var positions = filtered.Select(x => DivaPosition(x.Node)).ToList();
@@ -754,7 +762,9 @@ public sealed class AvatarConverter
 
             // ...and the rest shape the physics springs back to: skirts are draped over the hips and
             // legs, so they never start inside a collision shape (the game ignores those).
-            var restDirections = kind == ChainType.Skirt ? DrapeSkirt(chain, filtered, positions[0], directions, lengths) : directions;
+            var restDirections = kind is ChainType.Skirt or ChainType.Other
+                ? DrapeSkirt(chain, filtered, positions[0], directions, lengths, kind)
+                : directions;
 
             var frames = new List<Quaternion>();     // bind frames (skinning)
             var restFrames = new List<Quaternion>(); // physics rest frames
@@ -909,8 +919,64 @@ public sealed class AvatarConverter
                 shapes.Add(new Shape { Owner = capsule.Owner, A = capsule.A, B = capsule.B, Radius = capsule.Radius, Capsule = true });
         }
 
+        // Ties, ribbons and hair lying on the chest: the breasts (the VRM's colliders sit on the
+        // chest bones and leave them out).
+        if (kind is ChainType.Other or ChainType.Hair)
+        {
+            foreach (var bust in BustShapes())
+                shapes.Add(new Shape { Owner = bust.Owner, A = bust.A, B = bust.B, Radius = bust.Radius * size, Capsule = false });
+        }
+
         mChainShapes[chain] = shapes;
         return shapes;
+    }
+
+    private List<Shape> mBustShapes;
+
+    /// <summary>A sphere fitted to each breast, attached to the bone the breast hangs from.</summary>
+    private List<Shape> BustShapes()
+    {
+        if (mBustShapes != null)
+            return mBustShapes;
+        mBustShapes = new List<Shape>();
+        foreach (var chain in mModel.SpringChains)
+        {
+            string names = string.Join(" ", chain.Joints.Select(j => mModel.Nodes[j.Node].Name)).ToUpperInvariant();
+            if (!(names.Contains("BUST") || names.Contains("BREAST") || names.Contains("OPPAI") || names.Contains("MUNE")) ||
+                chain.Joints.Count == 0)
+                continue;
+
+            var joints = chain.Joints.Select(j => j.Node).ToHashSet();
+            var points = new List<Vector3>();
+            foreach (var primitive in mModel.Primitives)
+            {
+                if (primitive.Joints == null || primitive.Weights == null)
+                    continue;
+                for (int v = 0; v < primitive.Positions.Length; v++)
+                {
+                    float w = 0;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (joints.Contains(primitive.Joints[v * 4 + k]))
+                            w += primitive.Weights[v * 4 + k];
+                    }
+                    if (w >= 0.5f)
+                        points.Add(ToDiva(primitive.Positions[v]));
+                }
+            }
+            if (points.Count < 20)
+                continue;
+
+            var center = points.Aggregate(Vector3.Zero, (a, b) => a + b) / points.Count;
+            var distances = points.Select(p => Vector3.Distance(p, center)).OrderBy(x => x).ToList();
+            float radius = distances[(int)(distances.Count * 0.8f)];
+            mBustShapes.Add(new Shape
+            {
+                Owner = NearestEx(mModel.Nodes[chain.Joints[0].Node].Parent).Name, A = center, B = center, Radius = radius
+            });
+        }
+        mResult.BustSpheres = mBustShapes.Select(x => (x.A, x.Radius * mOptions.Physics.CollisionSize)).ToList();
+        return mBustShapes;
     }
 
     private static float SegmentDistance(Vector3 point, Vector3 a, Vector3 b)
@@ -926,12 +992,14 @@ public sealed class AvatarConverter
     /// centre line) just far enough to clear it, plus the optional skirt_flare. Later segments keep
     /// their modelled direction, so the skirt hangs from where it clears the body.
     /// </summary>
-    private List<Vector3> DrapeSkirt(SpringChain chain, List<SpringJoint> joints, Vector3 root, List<Vector3> directions, List<float> lengths)
+    private List<Vector3> DrapeSkirt(SpringChain chain, List<SpringJoint> joints, Vector3 root, List<Vector3> directions, List<float> lengths,
+        ChainType kind = ChainType.Skirt)
     {
-        var shapes = ChainShapes(chain, ChainType.Skirt);
+        bool skirt = kind == ChainType.Skirt;
+        var shapes = ChainShapes(chain, kind);
         int hips = mModel.Human("hips");
         var axis = hips >= 0 ? DivaPosition(hips) : root;
-        float flare = mOptions.Physics.SkirtFlare * MathF.PI / 180;
+        float flare = skirt ? mOptions.Physics.SkirtFlare * MathF.PI / 180 : 0;
         var result = new List<Vector3>();
         var start = root;
         var rest = new List<Vector3> { root };
@@ -993,14 +1061,17 @@ public sealed class AvatarConverter
                 }
                 if (chosen < 0)
                     chosen = bestAngle * MathF.PI / 180;
-                if (chosen > 0)
+                if (chosen > 0 && skirt)
                     mDrapedSegments++;
             }
 
             if (i == 0)
                 chosen += flare;
-            mDrapeMaxAngle = MathF.Max(mDrapeMaxAngle, chosen * 180 / MathF.PI);
-            mSkirtSegments++;
+            if (skirt)
+            {
+                mDrapeMaxAngle = MathF.Max(mDrapeMaxAngle, chosen * 180 / MathF.PI);
+                mSkirtSegments++;
+            }
 
             var restDirection = Turned(chosen);
             result.Add(restDirection * directions[i].Length());
@@ -1008,6 +1079,8 @@ public sealed class AvatarConverter
             rest.Add(start);
         }
 
+        if (!skirt)
+            return result;
         mResult.SkirtRest.Add(rest);
         mResult.SkirtShapes.Add(shapes.Select(x => (x.A, x.B, x.Radius)).ToList());
         mResult.DrapedSegments = mDrapedSegments;
@@ -1128,6 +1201,7 @@ public sealed class AvatarConverter
     }
 
     private const int MaxCollisionsPerChain = 12;
+    private const float SkirtMoveCancel = 0.5f;
     private int mCollisionCount;
 
     /// <summary>A shape as a DIVA osage collision: type 1 ball (sphere), 2 cylinder (capsule), in its bone's frame.</summary>
@@ -1185,19 +1259,27 @@ public sealed class AvatarConverter
             ChainType.Hair => (physics.HairWeight, physics.HairStiffness),
             // Breasts: firmer and lighter than other parts; their swing is also limited below.
             ChainType.Bust => (0.5f * physics.BustWeight, 3.0f * physics.BustStiffness),
-            _ => (physics.OtherWeight, physics.OtherStiffness)
+            // Ties, ribbons, coat tails: they keep their modelled shape (draped over the chest)
+            // instead of hanging straight through it.
+            _ => (physics.OtherWeight, 3.0f * physics.OtherStiffness)
         };
         parameter.Force *= weightScale;
         parameter.Stiffness = Math.Clamp(parameter.Stiffness * stiffnessScale, 0, 0.9f);
         if (kind == ChainType.Skirt)
+        {
             parameter.AirResistance = Math.Clamp(parameter.AirResistance * 0.75f, 0.05f, 1.0f);
+            // Skirts follow the body's own movement: with none of it, walking forward left the
+            // skirt behind, straight through the legs.
+            parameter.MoveCancel = Math.Clamp(Math.Max(parameter.MoveCancel, SkirtMoveCancel), 0, 1);
+        }
 
         var templateNode = template?.Nodes.FirstOrDefault();
         for (int i = 0; i < block.Nodes.Count; i++)
         {
             parameter.Nodes.Add(new OsageNodeParameter
             {
-                Radius = Math.Max(0.005f, joints[i].HitRadius * mResult.Scale),
+                // Skirt joints are given some thickness, so the leg collisions catch them.
+                Radius = Math.Max(kind == ChainType.Skirt ? 0.025f * mResult.Scale : 0.005f, joints[i].HitRadius * mResult.Scale),
                 Weight = templateNode?.Weight ?? 1.0f,
                 InertialCancel = templateNode?.InertialCancel ?? 0,
                 HingeYMin = templateNode?.HingeYMin ?? -90,

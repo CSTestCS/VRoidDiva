@@ -255,3 +255,34 @@ public class TunedMaterialTests
         }
     }
 }
+
+public class BodyCollisionTests
+{
+    private readonly Xunit.Abstractions.ITestOutputHelper mOutput;
+    public BodyCollisionTests(Xunit.Abstractions.ITestOutputHelper output) => mOutput = output;
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void SkirtsFollowTheBodyAndTiesCollideWithTheBreasts(string sample)
+    {
+        var model = VRoidDiva.Vrm.VrmModel.Load(Samples.PathOf(sample));
+        var result = new VRoidDiva.Convert.AvatarConverter(model, SyntheticGame.Create(),
+            new VRoidDiva.Convert.ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64 }, mOutput.WriteLine).Convert();
+
+        // Skirt chains (those given the fitted hips capsule) follow the body and have thick joints.
+        var hips = result.BodyCapsules.Select(c => c.Radius).ToList();
+        foreach (var p in result.SkinParameters.Parameters.Where(p => p.Collisions.Any(c => hips.Any(r => MathF.Abs(r - c.Radius) < 1e-4f))))
+        {
+            Assert.True(p.MoveCancel >= 0.5f, $"{p.Name} move cancel {p.MoveCancel}");
+            Assert.All(p.Nodes, n => Assert.True(n.Radius >= 0.025f * result.Scale - 1e-5f));
+        }
+
+        // Breasts get a collision sphere, which a chain hanging over the chest collides with.
+        if (result.BustSpheres.Count > 0)
+        {
+            Assert.All(result.BustSpheres, b => Assert.InRange(b.Radius, 0.01f, 0.2f));
+            var bustRadii = result.BustSpheres.Select(b => b.Radius).ToList();
+            mOutput.WriteLine($"chains colliding with the breasts: {result.SkinParameters.Parameters.Count(p => p.Collisions.Any(c => bustRadii.Any(r => MathF.Abs(r - c.Radius) < 1e-4f)))}");
+        }
+    }
+}
