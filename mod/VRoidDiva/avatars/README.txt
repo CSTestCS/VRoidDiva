@@ -27,12 +27,16 @@ MyAvatar.vrm, containing any of these lines:
     blink = 1.0               strength of blinking and closed eyes (0 or "off" disables it)
     texture_size = 2048       largest texture size (use 1024 to save memory)
 
-  Physics (1 = default, 0.5 = half, 2 = double):
+  Physics (multipliers: 0.5 = half, 2 = double):
     skirt_weight = 1          how strongly skirts are pulled down
     skirt_stiffness = 1       how strongly skirts spring back to their shape
-    hair_weight = 1
-    hair_stiffness = 1
-    other_weight = 1          other swinging parts: bust, ribbons, hoods...
+    hair_weight = 0.3         default 0.3: light, like the game's own hair
+    hair_stiffness = 0        default 0: hair swings freely
+    bust_weight = 1
+    bust_stiffness = 1
+    bust_range = 15           furthest the chest may swing, in degrees (lower it if
+                              clothes warp when she moves quickly)
+    other_weight = 1          other swinging parts: ribbons, hoods...
     other_stiffness = 1
     collision_size = 1        size of every physics collision. The model's own VRM
                               colliders are recreated as they are; parts they leave
@@ -74,3 +78,18 @@ If something goes wrong
 -----------------------
 The file VRoidDiva.log in the mod folder (one level up) explains what happened
 during the last game start.
+
+
+Texture folders (random textures)
+---------------------------------
+The first time a model is converted, a folder with the model's name is created next
+to it (MyAvatar\ next to MyAvatar.vrm), holding one folder per texture with the
+model's own texture inside. Put more pictures (PNG or JPG) into a texture's folder:
+each time the game starts, one picture is picked at random from every folder that
+holds more than one. A .txt with the same name as a picture (Hair_00_pink.txt next
+to Hair_00_pink.png) gives that picture its own material settings, using the same
+lines as MyAvatar.materials.txt, e.g. "gloss = 0.4" or "opacity = 0.8".
+
+In MyAvatar.materials.txt (and those .txt files), two settings control transparency:
+    transparency = auto       auto (as the model says), opaque, cutout or blend
+    opacity = 1               1 = solid, 0.5 = half see-through

@@ -11,8 +11,63 @@ public sealed class MaterialLook
     public float Gloss = -1;       // highlight strength 0..1 (negative: shader default)
     public float Sharpness = 0.5f; // 0 = wide soft highlight .. 1 = small sharp highlight
     public float Brightness = 1;   // multiplies the texture colour
+    public string Transparency = "auto"; // auto (as the VRM says), opaque, cutout, blend
+    public float Opacity = 1;      // 1 = solid; below 1 the whole material is see-through (blend)
 
     public static readonly string[] Shaders = { "auto", "skin", "cloth", "hair", "item" };
+    public static readonly string[] Transparencies = { "auto", "opaque", "cutout", "blend" };
+
+    public MaterialLook Clone() => (MaterialLook)MemberwiseClone();
+
+    /// <summary>Applies one "name = value" line; false if the name is not a material setting.</summary>
+    public bool Apply(string name, string value)
+    {
+        bool number = float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float f);
+        switch (name)
+        {
+            case "shader":
+                if (Shaders.Contains(value.ToLowerInvariant()))
+                    Shader = value.ToLowerInvariant();
+                return true;
+            case "gloss":
+                if (number)
+                    Gloss = Math.Clamp(f, 0, 1);
+                return true;
+            case "sharpness":
+                if (number)
+                    Sharpness = Math.Clamp(f, 0, 1);
+                return true;
+            case "brightness":
+                if (number)
+                    Brightness = Math.Clamp(f, 0, 2);
+                return true;
+            case "transparency":
+                if (Transparencies.Contains(value.ToLowerInvariant()))
+                    Transparency = value.ToLowerInvariant();
+                return true;
+            case "opacity":
+                if (number)
+                    Opacity = Math.Clamp(f, 0, 1);
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Applies the "name = value" lines of a text (# starts a comment).</summary>
+    public void ApplyText(IEnumerable<string> lines)
+    {
+        foreach (string raw in lines)
+        {
+            string line = raw;
+            int comment = line.IndexOf('#');
+            if (comment >= 0)
+                line = line[..comment];
+            int equals = line.IndexOf('=');
+            if (equals <= 0)
+                continue;
+            Apply(line[..equals].Trim().ToLowerInvariant(), VRoidDiva.AvatarSettings.CleanValue(line[(equals + 1)..], true));
+        }
+    }
 
     /// <summary>Default highlight strength: a little for skin, more for hair; much lower than the
     /// stock materials, which limit their highlights with specular textures that VRoid models lack.</summary>
@@ -24,7 +79,7 @@ public sealed class MaterialLook
     };
 
     public string Canonical() => string.Create(CultureInfo.InvariantCulture,
-        $"{Shader},{Gloss:0.###},{Sharpness:0.###},{Brightness:0.###}");
+        $"{Shader},{Gloss:0.###},{Sharpness:0.###},{Brightness:0.###},{Transparency},{Opacity:0.###}");
 }
 
 /// <summary>
@@ -96,28 +151,7 @@ public sealed class MaterialSettings
             if (current == null || equals <= 0)
                 continue;
 
-            string name = line[..equals].Trim().ToLowerInvariant();
-            string value = VRoidDiva.AvatarSettings.CleanValue(line[(equals + 1)..], true);
-            bool number = float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float f);
-            switch (name)
-            {
-                case "shader":
-                    if (MaterialLook.Shaders.Contains(value.ToLowerInvariant()))
-                        current.Shader = value.ToLowerInvariant();
-                    break;
-                case "gloss":
-                    if (number)
-                        current.Gloss = Math.Clamp(f, 0, 1);
-                    break;
-                case "sharpness":
-                    if (number)
-                        current.Sharpness = Math.Clamp(f, 0, 1);
-                    break;
-                case "brightness":
-                    if (number)
-                        current.Brightness = Math.Clamp(f, 0, 2);
-                    break;
-            }
+            current.Apply(line[..equals].Trim().ToLowerInvariant(), VRoidDiva.AvatarSettings.CleanValue(line[(equals + 1)..], true));
         }
 
         return settings;
@@ -158,6 +192,8 @@ public sealed class MaterialSettings
             text.AppendLine("#   gloss      = strength of the shiny highlight: 0 = matte, 1 = very shiny");
             text.AppendLine("#   sharpness  = 0 = wide, soft highlight; 1 = small, sharp highlight");
             text.AppendLine("#   brightness = multiplies the texture colour: 1 = unchanged, 0.8 = darker, 1.2 = lighter");
+            text.AppendLine("#   transparency = auto (as the model says), opaque, cutout (see-through where the texture is) or blend (smooth)");
+            text.AppendLine("#   opacity    = 1 = solid, 0.5 = half see-through (the whole material)");
             text.AppendLine("#");
             text.AppendLine("# Delete a section (or this file) to go back to the defaults.");
         }
@@ -171,6 +207,8 @@ public sealed class MaterialSettings
             text.AppendLine(string.Create(CultureInfo.InvariantCulture, $"gloss = {MaterialLook.DefaultGloss(shader):0.###}"));
             text.AppendLine("sharpness = 0.5");
             text.AppendLine("brightness = 1");
+            text.AppendLine("transparency = auto");
+            text.AppendLine("opacity = 1");
         }
 
         File.AppendAllText(path, text.ToString(), new UTF8Encoding(false));

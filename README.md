@@ -33,12 +33,15 @@ expressions = 1.0        # strength of the smile/angry/sad/surprised blend shape
 blink = 1.0              # strength of blinking and closed eyes; 0 or off disables it
 texture_size = 2048      # largest texture size; 1024 saves memory
 
-# physics (multipliers: 1 = default, 0.5 = half, 2 = double)
+# physics (multipliers: 0.5 = half, 2 = double)
 skirt_weight = 1         # how strongly skirts are pulled down
 skirt_stiffness = 1      # how strongly skirts spring back to their shape
-hair_weight = 1
-hair_stiffness = 1
-other_weight = 1         # other swinging parts: bust, ribbons, hoods...
+hair_weight = 0.3        # default 0.3: light, like the game's own hair
+hair_stiffness = 0       # default 0: hair swings freely
+bust_weight = 1
+bust_stiffness = 1
+bust_range = 15          # furthest the chest may swing, in degrees
+other_weight = 1         # other swinging parts: ribbons, hoods...
 other_stiffness = 1
 collision_size = 1       # size of every physics collision (the VRM's own colliders, recreated)
 skirt_flare = 0          # degrees the skirt's resting shape is turned outward (e.g. 15)
@@ -67,9 +70,36 @@ sharpness = 0.5      # 0 = wide, soft highlight; 1 = small, sharp highlight
 brightness = 1       # 1 = texture colour unchanged, 0.8 = darker, 1.2 = lighter
 ```
 
+Two more settings control transparency:
+
+```
+transparency = auto  # auto (as the model says), opaque, cutout or blend
+opacity = 1          # 1 = solid, 0.5 = half see-through (the whole material)
+```
+
 Edit the values, save the file and start the game: the avatar is converted again. Delete
 a section, or the whole file, to go back to the defaults. Textures added to the model later
 get their own section with the defaults.
+
+### Texture folders (random textures)
+
+The first time a model is converted, VRoidDiva also creates a folder named after it next to it
+(`Sakura\` next to `Sakura.vrm`), with one folder per texture of the model, each holding the
+model's own texture:
+
+```
+avatars\Sakura\Body_00_CLOTH\Body_00_CLOTH.png
+avatars\Sakura\Hair_00\Hair_00.png
+```
+
+Put more pictures (PNG or JPG) into a texture's folder. Each time the game starts, one picture
+is picked at random from every folder that holds more than one. A picture is laid on the model
+the same way as the texture it sits with, so draw it over that texture as a template. To give a
+picture its own material settings, put a `.txt` with the same name next to it
+(`Body_00_CLOTH_red.txt` next to `Body_00_CLOTH_red.png`). It takes the same lines as the
+material settings file, e.g. `gloss = 0.4` or `opacity = 0.8`, and anything it leaves out
+comes from the material settings file. Avatars with such folders are converted again at every
+start, which adds a few seconds per avatar.
 
 ## What it does
 

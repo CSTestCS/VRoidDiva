@@ -44,22 +44,28 @@ public sealed class ConvertOptions
     /// <summary>Per-texture look settings (avatars/&lt;model&gt;.materials.txt).</summary>
     public MaterialSettings Materials = new();
 
+    /// <summary>Pictures picked from the avatar's texture folders, by image index (replacing the model's own).</summary>
+    public Dictionary<int, TextureChoice> TextureChoices = new();
+
 }
 
 public sealed class PhysicsSettings
 {
-    public float HairWeight = 1, HairStiffness = 1;
+    // Hair defaults: lighter and looser than the VRM's own springs, closer to how the game's hair moves.
+    public float HairWeight = 0.3f, HairStiffness = 0;
     public float SkirtWeight = 1, SkirtStiffness = 1;
     public float OtherWeight = 1, OtherStiffness = 1;
+    public float BustWeight = 1, BustStiffness = 1, BustRange = 15; // range: largest swing, degrees
     public float CollisionSize = 1;
     public float SkirtFlare; // extra outward angle of the skirt's rest shape, degrees
 
     public override string ToString() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{CollisionSize},{SkirtFlare}");
+        $"{HairWeight},{HairStiffness},{SkirtWeight},{SkirtStiffness},{OtherWeight},{OtherStiffness},{BustWeight},{BustStiffness},{BustRange},{CollisionSize},{SkirtFlare}");
 
     public string Describe() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
         $"skirt weight {SkirtWeight:0.##} stiffness {SkirtStiffness:0.##}, hair weight {HairWeight:0.##} stiffness {HairStiffness:0.##}, " +
-        $"other weight {OtherWeight:0.##} stiffness {OtherStiffness:0.##}, collision size {CollisionSize:0.##}, skirt flare {SkirtFlare:0.#} degrees");
+        $"other weight {OtherWeight:0.##} stiffness {OtherStiffness:0.##}, bust weight {BustWeight:0.##} stiffness {BustStiffness:0.##} " +
+        $"range {BustRange:0.#} degrees, collision size {CollisionSize:0.##}, skirt flare {SkirtFlare:0.#} degrees");
 }
 
 public sealed class ConvertResult
@@ -635,11 +641,11 @@ public sealed class AvatarConverter
         return mExByNode[mModel.Human("hips")];
     }
 
-    private enum ChainType { Hair, Skirt, Other }
+    private enum ChainType { Hair, Skirt, Other, Bust }
 
     private void BuildOsage()
     {
-        var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0 };
+        var kinds = new Dictionary<ChainType, int> { [ChainType.Hair] = 0, [ChainType.Skirt] = 0, [ChainType.Other] = 0, [ChainType.Bust] = 0 };
         int chainIndex = 0;
         var used = new HashSet<int>(mExByNode.Keys);
 
@@ -744,7 +750,7 @@ public sealed class AvatarConverter
         }
 
         mLog($"Physics: {mOsageBlocks.Count} osage chains from {mModel.SpringChains.Count} spring bone chains " +
-             $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Other]} other); " +
+             $"({kinds[ChainType.Hair]} hair, {kinds[ChainType.Skirt]} skirt, {kinds[ChainType.Bust]} bust, {kinds[ChainType.Other]} other); " +
              $"{BodyCapsules().Count} body collision capsules from the mesh; {mCollisionCount} collision shapes in all " +
              $"({mOsageBlocks.Sum(x => x.Nodes.Count)} physics nodes)");
         if (kinds[ChainType.Skirt] > 0)
@@ -794,8 +800,8 @@ public sealed class AvatarConverter
             return ChainType.Skirt;
         if (names.Contains("HAIR") || names.Contains("BANG") || names.Contains("PONY") || names.Contains("TAIL"))
             return ChainType.Hair;
-        if (names.Contains("BUST") || names.Contains("BREAST"))
-            return ChainType.Other;
+        if (names.Contains("BUST") || names.Contains("BREAST") || names.Contains("OPPAI") || names.Contains("MUNE"))
+            return ChainType.Bust;
         if (parent != null && (parent.Name is "vrd_hips" or "vrd_leftUpperLeg" or "vrd_rightUpperLeg") &&
             !names.Contains("BUST") && !names.Contains("BREAST"))
             return ChainType.Skirt;
@@ -1134,6 +1140,8 @@ public sealed class AvatarConverter
         {
             ChainType.Skirt => (0.6f * physics.SkirtWeight, 1.3f * physics.SkirtStiffness),
             ChainType.Hair => (physics.HairWeight, physics.HairStiffness),
+            // Breasts: firmer and lighter than other parts; their swing is also limited below.
+            ChainType.Bust => (0.5f * physics.BustWeight, 3.0f * physics.BustStiffness),
             _ => (physics.OtherWeight, physics.OtherStiffness)
         };
         parameter.Force *= weightScale;
@@ -1154,6 +1162,21 @@ public sealed class AvatarConverter
                 HingeZMin = templateNode?.HingeZMin ?? -90,
                 HingeZMax = templateNode?.HingeZMax ?? 90
             });
+        }
+
+        // Breasts may move, but never far enough to warp the clothes over them.
+        if (kind == ChainType.Bust)
+        {
+            float range = Math.Clamp(physics.BustRange, 1, 90);
+            parameter.HingeY = range;
+            parameter.HingeZ = range;
+            foreach (var node in parameter.Nodes)
+            {
+                node.HingeYMin = -range;
+                node.HingeYMax = range;
+                node.HingeZMin = -range;
+                node.HingeZMax = range;
+            }
         }
 
         // Collisions: the VRM's own colliders (plus fitted hips/legs where a skirt has none), only
@@ -1551,7 +1574,8 @@ public sealed class AvatarConverter
             finished.Diffuse = new Vector4(diffuse.X * look.Brightness, diffuse.Y * look.Brightness, diffuse.Z * look.Brightness, diffuse.W);
             body.Materials[i] = finished;
             summary.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}"));
+                $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}" +
+                $"{(look.Transparency != "auto" ? $" transparency {look.Transparency}" : "")}{(look.Opacity < 1 ? $" opacity {look.Opacity:0.##}" : "")}"));
         }
 
         if (stockMaterials.Count > 0)
@@ -1767,8 +1791,20 @@ public sealed class AvatarConverter
     private Material CreateMaterial(VrmMaterial source, TextureSet textureSet, Dictionary<(int, Vector4), Texture> cache)
     {
         var look = mOptions.Materials.For(MaterialSettings.KeyFor(mModel, source));
+        TextureChoice choice = null;
+        if (source.BaseColorImage >= 0 && mOptions.TextureChoices.TryGetValue(source.BaseColorImage, out choice) && choice.Look != null)
+            look = choice.Look;
         string shader = look.Shader == "auto" ? MaterialSettings.AutoShader(source.Name) : look.Shader.ToUpperInvariant();
         mMaterialLooks.Add((MaterialSettings.KeyFor(mModel, source), look));
+        var alphaMode = look.Transparency switch
+        {
+            "opaque" => AlphaMode.Opaque,
+            "cutout" => AlphaMode.Mask,
+            "blend" => AlphaMode.Blend,
+            _ => source.AlphaMode
+        };
+        if (look.Opacity < 1 && alphaMode == AlphaMode.Mask)
+            alphaMode = AlphaMode.Blend;
 
         var material = new Material
         {
@@ -1787,15 +1823,27 @@ public sealed class AvatarConverter
         if (source.BaseColorImage >= 0)
         {
             var tint = source.BaseColor;
-            if (!cache.TryGetValue((source.BaseColorImage, tint), out var texture))
+            // The cache key tells transparency apart too: an opaque setting drops the texture's alpha.
+            var cacheTint = new Vector4(tint.X, tint.Y, tint.Z, alphaMode == AlphaMode.Opaque ? -1 - tint.W : tint.W);
+            if (!cache.TryGetValue((source.BaseColorImage, cacheTint), out var texture))
             {
-                var (data, _, _) = mModel.Document.GetImage(source.BaseColorImage);
-                var image = RgbaImage.Decode(data).Tinted(tint.X, tint.Y, tint.Z, tint.W);
+                var data = choice?.Data ?? mModel.Document.GetImage(source.BaseColorImage).Data;
+                RgbaImage decoded;
+                try
+                {
+                    decoded = RgbaImage.Decode(data);
+                }
+                catch (Exception e) when (choice != null)
+                {
+                    mLog($"texture {choice.Key}: {Path.GetFileName(choice.File)} could not be read ({e.Message}); the model's own is used");
+                    decoded = RgbaImage.Decode(mModel.Document.GetImage(source.BaseColorImage).Data);
+                }
+                var image = decoded.Tinted(tint.X, tint.Y, tint.Z, tint.W);
                 string textureName = $"{mOptions.ObjectSetName}_TEX{cache.Count:D2}";
-                bool alpha = source.AlphaMode != AlphaMode.Opaque && image.HasTransparency();
+                bool alpha = alphaMode != AlphaMode.Opaque && image.HasTransparency();
                 texture = TextureBuilder.Build(image, textureName, MurmurHash.Calculate(textureName), mOptions.MaxTextureSize, alpha);
                 textureSet.Textures.Add(texture);
-                cache[(source.BaseColorImage, tint)] = texture;
+                cache[(source.BaseColorImage, cacheTint)] = texture;
             }
 
             material.Diffuse = Vector4.One;
@@ -1819,7 +1867,7 @@ public sealed class AvatarConverter
             material.Diffuse = source.BaseColor;
         }
 
-        switch (source.AlphaMode)
+        switch (alphaMode)
         {
             case AlphaMode.Mask:
                 material.PunchThrough = true;
@@ -1829,6 +1877,17 @@ public sealed class AvatarConverter
                 material.SrcBlendFactor = BlendFactor.SrcAlpha;
                 material.DstBlendFactor = BlendFactor.InverseSrcAlpha;
                 break;
+        }
+
+        // Opacity below 1: the whole material is see-through.
+        if (look.Opacity < 1)
+        {
+            material.AlphaMaterial = true;
+            material.PunchThrough = false;
+            material.SrcBlendFactor = BlendFactor.SrcAlpha;
+            material.DstBlendFactor = BlendFactor.InverseSrcAlpha;
+            var d = material.Diffuse;
+            material.Diffuse = new Vector4(d.X, d.Y, d.Z, d.W * look.Opacity);
         }
 
         material.SortMaterialTextures();

@@ -104,6 +104,12 @@ public sealed class AvatarSettings
                             settings.Expressions = amount;
                     }
                     break;
+                case "bust_range":
+                    if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float bustRange))
+                        settings.Physics.BustRange = Math.Clamp(bustRange, 1, 90);
+                    else
+                        settings.Warnings.Add($"bust_range = {value}: not a number of degrees, ignored");
+                    break;
                 case "skirt_flare":
                     if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float flare))
                         settings.Physics.SkirtFlare = Math.Clamp(flare, 0, 60);
@@ -116,6 +122,8 @@ public sealed class AvatarSettings
                 case "skirt_stiffness":
                 case "other_weight":
                 case "other_stiffness":
+                case "bust_weight":
+                case "bust_stiffness":
                 case "collision_size":
                     if (!float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float factor))
                         settings.Warnings.Add($"{key} = {value}: not a number, ignored");
@@ -131,6 +139,8 @@ public sealed class AvatarSettings
                             case "skirt_stiffness": p.SkirtStiffness = factor; break;
                             case "other_weight": p.OtherWeight = factor; break;
                             case "other_stiffness": p.OtherStiffness = factor; break;
+                            case "bust_weight": p.BustWeight = factor; break;
+                            case "bust_stiffness": p.BustStiffness = factor; break;
                             default: p.CollisionSize = factor; break;
                         }
                     }
@@ -459,7 +469,8 @@ public static class Program
                 ExpressionStrength = settings.Expressions, BlinkStrength = settings.Blink,
                 Materials = settings.Materials,
                 Physics = settings.Physics,
-                DiagnosticVariants = false
+                DiagnosticVariants = false,
+                TextureChoices = PickTextures(vrmPath, model, settings)
             }, m => Log("  " + m));
         var result = converter.Convert();
         IdAllocator.AssignObjectIds(result, manifest, ids, slot);
@@ -526,16 +537,40 @@ public static class Program
     private static void EnsureMaterialSettings(string vrmPath)
     {
         string path = MaterialSettings.PathFor(vrmPath);
-        if (File.Exists(path))
+        bool folders = Directory.Exists(TextureVariants.FolderFor(vrmPath));
+        if (File.Exists(path) && folders)
             return;
         try
         {
-            if (MaterialSettings.WriteMissing(path, VrmModel.Load(vrmPath)))
+            var model = VrmModel.Load(vrmPath);
+            if (!File.Exists(path) && MaterialSettings.WriteMissing(path, model))
                 Log($"Wrote material settings: {Path.GetFileName(path)}");
+            if (!folders)
+            {
+                int created = TextureVariants.Prepare(vrmPath, model);
+                Log($"Wrote texture folders: {Path.GetFileName(TextureVariants.FolderFor(vrmPath))}\\ ({created} textures)");
+            }
         }
         catch (Exception e)
         {
-            Log($"Could not write {Path.GetFileName(path)}: {e.Message}");
+            Log($"Could not write the settings or texture folders of {Path.GetFileName(vrmPath)}: {e.Message}");
+        }
+    }
+
+    /// <summary>One picture per texture folder (at random where a folder holds several).</summary>
+    private static Dictionary<int, TextureChoice> PickTextures(string vrmPath, VrmModel model, AvatarSettings settings)
+    {
+        try
+        {
+            int created = TextureVariants.Prepare(vrmPath, model); // folders of textures new to the model
+            if (created > 0)
+                Log($"  {created} new texture folder(s) in {Path.GetFileName(TextureVariants.FolderFor(vrmPath))}\\");
+            return TextureVariants.Choose(vrmPath, model, settings.Materials, Random.Shared, m => Log("  " + m));
+        }
+        catch (Exception e)
+        {
+            Log($"  texture folders could not be read ({e.Message}); the model's own textures are used");
+            return new Dictionary<int, TextureChoice>();
         }
     }
 
@@ -547,7 +582,12 @@ public static class Program
             var hash = sha.ComputeHash(stream);
             string png = ModuleImage.PngPathFor(vrmPath);
             string image = File.Exists(png) ? System.Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(png))) : "-";
-            return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}|{image}";
+            // Texture folders: any change converts again; folders with several pictures convert
+            // at every start, for a new random pick.
+            var (textures, random) = TextureVariants.Scan(vrmPath);
+            if (random)
+                textures += "|" + Guid.NewGuid().ToString("N");
+            return $"{ConverterVersion}|{settings}|{System.Convert.ToHexString(hash)}|{image}|{textures}";
         }
     }
 

@@ -156,8 +156,8 @@ public static class MeshFinisher
         material.DoubleSided = converted.DoubleSided;
         material.PunchThrough = converted.PunchThrough;
         material.AlphaTexture = converted.AlphaTexture;
-        material.AlphaMaterial = false;
-        if (converted.AlphaTexture)
+        material.AlphaMaterial = converted.AlphaMaterial;
+        if (converted.AlphaTexture || converted.AlphaMaterial)
         {
             material.SrcBlendFactor = BlendFactor.SrcAlpha;
             material.DstBlendFactor = BlendFactor.InverseSrcAlpha;
