@@ -193,3 +193,23 @@ public class TextureVariantTests
         Assert.True(capped.Body.Skin.Bones.Count < full.Body.Skin.Bones.Count);
     }
 }
+
+public class StockMaterialTests
+{
+    [Fact]
+    public void StockTextureSlotsNeverDropTheAvatarsAlpha()
+    {
+        var stock = new MikuMikuLibrary.Materials.Material { Name = "body", ShaderName = "SKIN" };
+        stock.MaterialTextures[0] = new MikuMikuLibrary.Materials.MaterialTexture
+            { Type = MikuMikuLibrary.Materials.MaterialTextureType.Color, TextureId = 5, IgnoreAlpha = true, AlphaBlend = 3 };
+        var converted = new MikuMikuLibrary.Materials.Material { Name = "brow", ShaderName = "SKIN", PunchThrough = true };
+        converted.MaterialTextures[0] = new MikuMikuLibrary.Materials.MaterialTexture
+            { Type = MikuMikuLibrary.Materials.MaterialTextureType.Color, TextureId = 9 };
+
+        var finished = VRoidDiva.Convert.MeshFinisher.FromStock(stock, converted);
+        var slot = finished.MaterialTextures.First(x => x.TextureId == 9);
+        Assert.False(slot.IgnoreAlpha);
+        Assert.Equal(0u, slot.AlphaBlend);
+        Assert.True(finished.PunchThrough);
+    }
+}

@@ -147,6 +147,10 @@ public static class MeshFinisher
                 CopyProperties(ours, slot);
             slot.Type = MaterialTextureType.Color;
             slot.TextureId = ours.TextureId;
+            // Some stock slots ignore the texture's alpha (Rin's skin); the avatar's textures need
+            // it for cutouts such as eyebrows and lashes.
+            slot.IgnoreAlpha = ours.IgnoreAlpha;
+            slot.AlphaBlend = ours.AlphaBlend;
             material.MaterialTextures[0] = slot;
         }
 
