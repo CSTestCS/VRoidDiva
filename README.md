@@ -73,9 +73,13 @@ brightness = 1       # 1 = texture colour unchanged, 0.8 = darker, 1.2 = lighter
 Two more settings control transparency:
 
 ```
-transparency = auto  # auto (as the model says), opaque, cutout or blend
+transparency = auto  # auto, opaque, cutout or blend
 opacity = 1          # 1 = solid, 0.5 = half see-through (the whole material)
 ```
+
+With `auto`, parts the model blends (eyebrows, lashes, hair...) are drawn as cutouts, which the
+game handles reliably; blending is kept only for textures that are mostly see-through, such as
+glasses lenses.
 
 Edit the values, save the file and start the game: the avatar is converted again. Delete
 a section, or the whole file, to go back to the defaults. Textures added to the model later

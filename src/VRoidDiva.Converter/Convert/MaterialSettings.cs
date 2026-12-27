@@ -192,7 +192,7 @@ public sealed class MaterialSettings
             text.AppendLine("#   gloss      = strength of the shiny highlight: 0 = matte, 1 = very shiny");
             text.AppendLine("#   sharpness  = 0 = wide, soft highlight; 1 = small, sharp highlight");
             text.AppendLine("#   brightness = multiplies the texture colour: 1 = unchanged, 0.8 = darker, 1.2 = lighter");
-            text.AppendLine("#   transparency = auto (as the model says), opaque, cutout (see-through where the texture is) or blend (smooth)");
+            text.AppendLine("#   transparency = auto, opaque, cutout (see-through where the texture is) or blend (smooth)");
             text.AppendLine("#   opacity    = 1 = solid, 0.5 = half see-through (the whole material)");
             text.AppendLine("#");
             text.AppendLine("# Delete a section (or this file) to go back to the defaults.");

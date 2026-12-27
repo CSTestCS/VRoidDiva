@@ -23,6 +23,22 @@ public sealed class RgbaImage
         return new RgbaImage(image.Width, image.Height, image.Data);
     }
 
+    /// <summary>Of the pixels that are not fully transparent, the share that is partly see-through.</summary>
+    public double SeeThroughShare()
+    {
+        long visible = 0, partial = 0;
+        for (int i = 3; i < Pixels.Length; i += 4)
+        {
+            byte a = Pixels[i];
+            if (a <= 8)
+                continue;
+            visible++;
+            if (a < 240)
+                partial++;
+        }
+        return visible == 0 ? 0 : (double)partial / visible;
+    }
+
     public bool HasTransparency()
     {
         for (int i = 3; i < Pixels.Length; i += 4)

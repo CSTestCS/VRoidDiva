@@ -91,5 +91,7 @@ to Hair_00_pink.png) gives that picture its own material settings, using the sam
 lines as MyAvatar.materials.txt, e.g. "gloss = 0.4" or "opacity = 0.8".
 
 In MyAvatar.materials.txt (and those .txt files), two settings control transparency:
-    transparency = auto       auto (as the model says), opaque, cutout or blend
+    transparency = auto       auto, opaque, cutout or blend
     opacity = 1               1 = solid, 0.5 = half see-through
+"auto" draws blended parts (eyebrows, lashes...) as cutouts and keeps blending only for
+mostly see-through textures such as glasses lenses.

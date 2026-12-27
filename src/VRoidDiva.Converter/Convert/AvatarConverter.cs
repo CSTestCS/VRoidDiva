@@ -1618,12 +1618,24 @@ public sealed class AvatarConverter
             body.Materials[i] = finished;
             summary.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}" +
-                $"{(look.Transparency != "auto" ? $" transparency {look.Transparency}" : "")}{(look.Opacity < 1 ? $" opacity {look.Opacity:0.##}" : "")}"));
+                $" {(finished.AlphaTexture || finished.AlphaMaterial ? "blend" : finished.PunchThrough ? "cutout" : "opaque")}" +
+                $"{(look.Transparency != "auto" ? " (set)" : "")}{(look.Opacity < 1 ? $" opacity {look.Opacity:0.##}" : "")}"));
         }
 
         if (stockMaterials.Count > 0)
             mLog($"Materials based on stock {stockSkin?.Name ?? "-"} (skin) and {stockCloth?.Name ?? "-"} (cloth); " +
                  $"vertex data matches {(stockMesh != null ? "the stock body" : "defaults")}");
+        // Blended materials: the game draws a sub-mesh in its see-through pass only when it is marked so.
+        foreach (var mesh in body.Meshes)
+        foreach (var subMesh in mesh.SubMeshes)
+        {
+            var m = body.Materials[(int)subMesh.MaterialIndex];
+            if (m.AlphaTexture || m.AlphaMaterial)
+                subMesh.Flags |= SubMeshFlags.Transparent;
+            else
+                subMesh.Flags &= ~SubMeshFlags.Transparent;
+        }
+
         foreach (string line in summary.Distinct())
             mLog("  material " + line);
 
@@ -1833,6 +1845,34 @@ public sealed class AvatarConverter
         mResult.Morphs.Add(morph);
     }
 
+    /// <summary>
+    /// "auto" transparency: VRoid marks eyebrows, lashes, hair and more as blended, which the game
+    /// draws unreliably (with some characters' stock materials the cut-out parts show as solid
+    /// boxes). Those are drawn as cutouts; blending is kept only for textures that are really
+    /// see-through, such as glasses lenses.
+    /// </summary>
+    private AlphaMode AutoAlphaMode(VrmMaterial source)
+    {
+        if (source.AlphaMode != AlphaMode.Blend)
+            return source.AlphaMode;
+        if (source.BaseColorImage < 0)
+            return source.BaseColor.W < 0.98f ? AlphaMode.Blend : AlphaMode.Mask;
+        if (!mAutoAlpha.TryGetValue(source.BaseColorImage, out var mode))
+        {
+            var image = RgbaImage.Decode(mModel.Document.GetImage(source.BaseColorImage).Data);
+            double share = image.SeeThroughShare();
+            mode = share > SeeThroughForBlend ? AlphaMode.Blend : AlphaMode.Mask;
+            mAutoAlpha[source.BaseColorImage] = mode;
+            mLog(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"  {MaterialSettings.KeyFor(mModel, source)}: blended in the model, {share * 100:0}% partly see-through → " +
+                $"{(mode == AlphaMode.Blend ? "blend" : "cutout")}"));
+        }
+        return source.BaseColor.W < 0.98f ? AlphaMode.Blend : mode;
+    }
+
+    private readonly Dictionary<int, AlphaMode> mAutoAlpha = new();
+    private const double SeeThroughForBlend = 0.8;
+
     private Material CreateMaterial(VrmMaterial source, TextureSet textureSet, Dictionary<(int, Vector4), Texture> cache)
     {
         var look = mOptions.Materials.For(MaterialSettings.KeyFor(mModel, source));
@@ -1846,7 +1886,7 @@ public sealed class AvatarConverter
             "opaque" => AlphaMode.Opaque,
             "cutout" => AlphaMode.Mask,
             "blend" => AlphaMode.Blend,
-            _ => source.AlphaMode
+            _ => AutoAlphaMode(source)
         };
         if (look.Opacity < 1 && alphaMode == AlphaMode.Mask)
             alphaMode = AlphaMode.Blend;
