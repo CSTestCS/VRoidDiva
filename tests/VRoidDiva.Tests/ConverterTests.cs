@@ -537,6 +537,10 @@ public class ConverterTests
         Assert.All(result.FaceRest, x => Assert.InRange(new Vector3(x.Relative.M41, x.Relative.M42, x.Relative.M43).Length(), 0.001f, 0.25f));
         Assert.InRange(Vector3.Dot(result.HeadUp, result.HeadForward), -0.01f, 0.01f);
 
+        // Stock eye bones to follow: the eye bones turn by themselves, no eye vertices.
+        Assert.False(result.HasEyeVertices);
+        Assert.All(result.Morphs, m => Assert.Empty(m.Eyes));
+
         // The 'A' deltas are the avatar's own blend shape, converted to DIVA space and scale.
         float largestA = result.Morphs.Where(x => x.Deltas[0] != null).SelectMany(x => x.Deltas[0]).Max(x => x.Length());
         var aBind = binds[0];
@@ -544,6 +548,43 @@ public class ConverterTests
         float largestVrm = model.Primitives.Where(x => x.Mesh == aBind.Mesh)
             .SelectMany(x => x.MorphDeltas[aBind.MorphIndex]).Max(x => x.Length()) * aBind.Weight;
         Assert.InRange(largestA, largestVrm * result.Scale * 0.5f, largestVrm * result.Scale * binds.Count * 1.01f + 1e-6f);
+    }
+
+    [Theory]
+    [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
+    public void EyesWithoutStockEyeBonesTurnTheirVertices(string sample)
+    {
+        var model = VrmModel.Load(Samples.PathOf(sample));
+        var game = SyntheticGame.Create();
+        foreach (string eye in new[] { "kl_eye_l_wj", "kl_eye_r_wj" })
+            game.Bones.Remove(eye);
+        var result = new AvatarConverter(model, game, new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 256 },
+            mOutput.WriteLine).Convert();
+
+        // The vertices skinned to the VRM eye bones turn at runtime, about the eye centres
+        // (a few centimetres apart, at head height).
+        if (model.Human("leftEye") >= 0 && !model.LooksWithExpressions)
+        {
+            Assert.True(result.HasEyeVertices);
+            var eyes = result.Morphs.SelectMany(m => m.Eyes.Select(e => (m, e))).ToList();
+            Assert.Contains(eyes, x => x.e.Side == 0);
+            Assert.Contains(eyes, x => x.e.Side == 1);
+            float apart = Vector3.Distance(result.EyeCenters[0], result.EyeCenters[1]);
+            Assert.InRange(apart, 0.015f, 0.12f);
+            Assert.InRange(result.EyeCenters[0].Y, 1.2f, 1.7f);
+            foreach (var (m, e) in eyes)
+            {
+                Assert.InRange(e.Weight, 0.01f, 1.0001f);
+                var p = m.Positions[m.Vertices[e.Slot]];
+                Assert.True(Vector3.Distance(p, result.EyeCenters[e.Side]) < 0.1f, $"eye vertex {p} far from {result.EyeCenters[e.Side]}");
+            }
+            // The head's rest rotation is a rotation.
+            var h = result.HeadRotation;
+            var x = new Vector3(h[0], h[1], h[2]);
+            var y = new Vector3(h[3], h[4], h[5]);
+            Assert.InRange(x.Length(), 0.999f, 1.001f);
+            Assert.InRange(Vector3.Dot(x, y), -0.001f, 0.001f);
+        }
     }
 
     [Theory]
@@ -654,6 +695,8 @@ public class ConverterTests
                 Assert.Equal(manifest.ObjectSetId, morph.ReadUInt32());
                 Assert.Equal(MorphMesh.ShapeCount, morph.ReadInt32());
                 morph.ReadBytes(9 * 4);
+                Assert.Equal(result.HasEyeVertices ? 1 : 0, morph.ReadInt32());
+                morph.ReadBytes(15 * 4);
                 Assert.Equal(result.FaceRest.Count, morph.ReadInt32());
                 morph.ReadBytes(result.FaceRest.Count * 13 * 4);
                 var morphs = result.LipSync ? result.Morphs : new List<MorphMesh>();
@@ -667,6 +710,8 @@ public class ConverterTests
                     uint mask = morph.ReadUInt32();
                     Assert.Equal(m.Deltas.Select((d, k) => d != null ? 1u << k : 0u).Aggregate(0u, (a, b) => a | b), mask);
                     morph.ReadBytes(m.Vertices.Length * 12 * System.Numerics.BitOperations.PopCount(mask));
+                    Assert.Equal(m.Eyes.Count, morph.ReadInt32());
+                    morph.ReadBytes(m.Eyes.Count * 12);
                 }
 
                 Assert.Equal(result.Body.Id, morph.ReadUInt32());

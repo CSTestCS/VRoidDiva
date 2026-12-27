@@ -99,14 +99,16 @@ data is included in the mod.
   apart tells wide shapes (I, E) from rounded ones (U, O). The DLL then blends the
   matching blend shapes into the avatar's face mesh on the GPU. If an avatar lacks one of
   the shapes, a partly opened A is used in its place.
-- **Blinking, expressions and gaze from the avatar's own blend shapes.** The game animates
-  the hidden face bones (eyelids, eye rims, brows, mouth corners, eyes) from each song's
-  expression and eye data. The converter stores where those bones sit on a neutral face; the
-  DLL compares each frame with it. Closing eyelids show the avatar's **blink** (one eye:
-  **blinkLeft/blinkRight**). Raised mouth corners show **happy** with closed eyes, or **relaxed**
-  with open ones. Lowered brows show **angry**, raised brows show **surprised**, and lowered
-  mouth corners show **sad**. Avatars whose eyes look around with blend shapes rather
-  than eye bones also get **lookUp/Down/Left/Right**.
+- **Blinking, expressions and eye movement.** The game animates the hidden face bones
+  (eyelids, eye rims, lashes, brows, mouth corners and eyes) from each song's expression and
+  eye data. `VRoidDiva.dll` reads them every frame. It learns their neutral position while the
+  performer is on stage, the way the face sits most of the time, and compares each frame with
+  it. Closing eyelids show the avatar's **blink** shape (one eye: **blinkLeft/blinkRight**).
+  Raised mouth corners show **happy** with closed eyes, or **relaxed** with open ones. Lowered
+  brows show **angry**, raised brows show **surprised**, and lowered mouth corners show **sad**.
+  The avatar's eyes turn as far as the game's eyes do: the vertices skinned to the VRM eye bones
+  turn about the eye bone, as the bone itself would turn them. Avatars whose eyes look with
+  blend shapes use **lookUp/Down/Left/Right** instead.
 - **Every performer at once.** Each performer has its own face. Several performers can wear
   the same avatar: each extra one draws from its own copy of the face mesh. A hook on the
   game's mesh draw tells them apart by where the face is.

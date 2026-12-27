@@ -6,7 +6,7 @@
 
 #define VRD_MAGIC 0x4D445256u /* "VRDM" */
 #define VRD_VERSION_MIN 1
-#define VRD_VERSION_MAX 4
+#define VRD_VERSION_MAX 5
 
 typedef struct reader
 {
@@ -123,6 +123,14 @@ int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
             avatar->forward[k] = read_f32(&r);
         for (k = 0; k < 3; k++)
             avatar->left[k] = read_f32(&r);
+        if (version >= 5)
+        {
+            avatar->has_eyes = (int)read_u32(&r);
+            for (k = 0; k < 9; k++)
+                avatar->head_rot[k] = read_f32(&r);
+            for (k = 0; k < 6; k++)
+                avatar->eye_center[k / 3][k % 3] = read_f32(&r);
+        }
         avatar->face_bone_count = read_u32(&r);
         if (avatar->face_bone_count > VRD_FACE_BONES_MAX)
             r.failed = 1;
@@ -162,6 +170,28 @@ int vrd_load(const void *data, size_t size, vrd_avatar *avatar)
                 mesh->deltas[k] = deltas;
             else
                 free(deltas); /* a shape this DLL does not know */
+        }
+        if (version >= 5 && !r.failed)
+        {
+            mesh->eye_count = read_u32(&r);
+            if (mesh->eye_count > mesh->morph_count)
+                r.failed = 1;
+            else
+            {
+                mesh->eye_slots = (uint32_t *)calloc(mesh->eye_count ? mesh->eye_count : 1, 4);
+                mesh->eye_sides = (uint32_t *)calloc(mesh->eye_count ? mesh->eye_count : 1, 4);
+                mesh->eye_weights = (float *)calloc(mesh->eye_count ? mesh->eye_count : 1, 4);
+                if (!mesh->eye_slots || !mesh->eye_sides || !mesh->eye_weights)
+                    r.failed = 1;
+                for (j = 0; j < mesh->eye_count && !r.failed; j++)
+                {
+                    mesh->eye_slots[j] = read_u32(&r);
+                    mesh->eye_sides[j] = read_u32(&r);
+                    mesh->eye_weights[j] = read_f32(&r);
+                    if (mesh->eye_slots[j] >= mesh->morph_count || mesh->eye_sides[j] > 1)
+                        r.failed = 1;
+                }
+            }
         }
         if (r.failed)
             break;
@@ -203,6 +233,9 @@ void vrd_free(vrd_avatar *avatar)
         {
             free(avatar->meshes[m].positions);
             free(avatar->meshes[m].vertices);
+            free(avatar->meshes[m].eye_slots);
+            free(avatar->meshes[m].eye_sides);
+            free(avatar->meshes[m].eye_weights);
             for (k = 0; k < VRD_SHAPES; k++)
                 free(avatar->meshes[m].deltas[k]);
         }
@@ -310,14 +343,23 @@ void vrd_range(const vrd_match *match, size_t *begin, size_t *end)
     *end = match->first + (size_t)match->mesh->max_vertex * match->stride + 12;
 }
 
-void vrd_apply(const vrd_match *match, const void *original, void *out, const float weights[VRD_SHAPES])
+void vrd_apply(const vrd_match *match, const void *original, void *out, const float state[VRD_STATE])
 {
     const vrd_mesh *mesh = match->mesh;
+    const vrd_avatar *avatar = match->avatar;
     size_t begin, end, j;
-    int k;
+    int k, turned[2];
 
     vrd_range(match, &begin, &end);
     memcpy(out, original, end - begin);
+
+    for (k = 0; k < 2; k++)
+    {
+        int i;
+        turned[k] = 0;
+        for (i = 0; i < 9; i++)
+            turned[k] |= state[VRD_STATE_EYE(k) + i] != 0;
+    }
 
     for (j = 0; j < mesh->morph_count; j++)
     {
@@ -327,14 +369,36 @@ void vrd_apply(const vrd_match *match, const void *original, void *out, const fl
         for (k = 0; k < VRD_SHAPES; k++)
         {
             const float *d;
-            if (weights[k] == 0 || !mesh->deltas[k])
+            if (state[k] == 0 || !mesh->deltas[k])
                 continue;
             d = mesh->deltas[k] + j * 3;
-            p[0] += d[0] * weights[k];
-            p[1] += d[1] * weights[k];
-            p[2] += d[2] * weights[k];
+            p[0] += d[0] * state[k];
+            p[1] += d[1] * state[k];
+            p[2] += d[2] * state[k];
         }
         memcpy((uint8_t *)out + at, p, 12);
+    }
+
+    /* Eyes: their vertices turn about the eye's centre, as the eye bone would turn them. */
+    if (avatar && avatar->has_eyes && (turned[0] || turned[1]))
+    {
+        for (j = 0; j < mesh->eye_count; j++)
+        {
+            uint32_t side = mesh->eye_sides[j];
+            const float *m = state + VRD_STATE_EYE(side), *c = avatar->eye_center[side];
+            size_t at = match->first + (size_t)mesh->vertices[mesh->eye_slots[j]] * match->stride - begin;
+            float p[3], d[3], w = mesh->eye_weights[j];
+            if (!turned[side])
+                continue;
+            memcpy(p, (uint8_t *)out + at, 12);
+            d[0] = p[0] - c[0];
+            d[1] = p[1] - c[1];
+            d[2] = p[2] - c[2];
+            /* row vector times (M - I) */
+            for (k = 0; k < 3; k++)
+                p[k] += w * (d[0] * m[k] + d[1] * m[3 + k] + d[2] * m[6 + k]);
+            memcpy((uint8_t *)out + at, p, 12);
+        }
     }
 }
 
@@ -413,20 +477,30 @@ static float shape_time(int k)
         return 0.035f;
     if (k <= VRD_BLINK_R)
         return 0.025f;
+    if (k >= VRD_SHAPES)
+        return 0.03f; /* eye turns */
     if (k >= VRD_LOOK_UP)
         return 0.05f;
     return 0.09f;
 }
 
-void vrd_smooth(float weights[VRD_SHAPES], const float target[VRD_SHAPES], float dt)
+void vrd_smooth(float weights[VRD_STATE], const float target[VRD_STATE], float dt)
 {
     int k;
     dt = clampf(dt, 0, 0.25f);
-    for (k = 0; k < VRD_SHAPES; k++)
+    for (k = 0; k < VRD_STATE; k++)
         weights[k] += (target[k] - weights[k]) * (1 - expf(-dt / shape_time(k)));
 }
 
 /* ------------------------------------------------------------------ face reading */
+
+const uint32_t vrd_pose_bone_index[VRD_POSE_BONES] = {
+    VRD_BONE_EYE_L, VRD_BONE_EYE_R,
+    VRD_BONE_EYELID_L_A, VRD_BONE_EYELID_L_B, VRD_BONE_EYELID_R_A, VRD_BONE_EYELID_R_B,
+    VRD_BONE_MABU_L_D, VRD_BONE_MABU_L_U, VRD_BONE_MABU_R_D, VRD_BONE_MABU_R_U,
+    0x47, 0x55, /* tl_eyelashes_l_wj, tl_eyelashes_r_wj */
+    VRD_BONE_MAYU_L, VRD_BONE_MAYU_R,
+    VRD_BONE_KUTI_L, VRD_BONE_KUTI_R, VRD_BONE_KUTI_U, VRD_BONE_KUTI_D};
 
 /* A 4x4 matrix in row-vector layout (axes in rows 0-2, position in row 3). */
 static void to_rows(const float in[16], float out[16])
@@ -459,6 +533,33 @@ static float dot3(const float a[3], const float b[3])
 static float length3(const float a[3])
 {
     return sqrtf(dot3(a, a));
+}
+
+/* Makes the three rows of a 3x3 matrix orthonormal (Gram-Schmidt). */
+static void orthonormalize(float m[9])
+{
+    float *x = m, *y = m + 3, *z = m + 6, len, d;
+    int k;
+    len = length3(x);
+    if (!(len > 1e-6f))
+        goto reset;
+    for (k = 0; k < 3; k++)
+        x[k] /= len;
+    d = dot3(x, y);
+    for (k = 0; k < 3; k++)
+        y[k] -= d * x[k];
+    len = length3(y);
+    if (!(len > 1e-6f))
+        goto reset;
+    for (k = 0; k < 3; k++)
+        y[k] /= len;
+    z[0] = x[1] * y[2] - x[2] * y[1];
+    z[1] = x[2] * y[0] - x[0] * y[2];
+    z[2] = x[0] * y[1] - x[1] * y[0];
+    return;
+reset:
+    memset(m, 0, 9 * sizeof(float));
+    m[0] = m[4] = m[8] = 1;
 }
 
 /*
@@ -502,17 +603,10 @@ static int relative(const float head_in[16], const float bone_in[16], float out[
         }
         for (k = 0; k < 3; k++)
             out[i * 3 + k] = row[0] * inv[k] + row[1] * inv[3 + k] + row[2] * inv[6 + k];
-        if (i < 3)
-        {
-            float len = length3(out + i * 3);
-            if (len > 1e-6f)
-            {
-                out[i * 3] /= len;
-                out[i * 3 + 1] /= len;
-                out[i * 3 + 2] /= len;
-            }
-        }
+        if (!isfinite(out[i * 3]) || !isfinite(out[i * 3 + 1]) || !isfinite(out[i * 3 + 2]))
+            return 0;
     }
+    orthonormalize(out);
     return 1;
 }
 
@@ -535,72 +629,66 @@ int vrd_face_bone_slot(const vrd_avatar *avatar, uint32_t index)
     return -1;
 }
 
-/* Current bone in the head's frame and its rest; 0 if the game or the converter lacks it. */
-static int face_bone(const vrd_avatar *avatar, const vrd_pose *pose, uint32_t index, float now[12], const float **rest)
+/* A game face bone in the head's frame this frame; 0 if the game gave none. */
+static int pose_bone(const vrd_pose *pose, int slot, float now[12])
 {
-    int slot = vrd_face_bone_slot(avatar, index);
-    if (slot < 0 || !pose->have_head || !pose->have[slot])
-        return 0;
-    if (!relative(pose->head, pose->bones[slot], now))
-        return 0;
-    *rest = avatar->face_bones[slot].rest;
-    return 1;
+    return pose->have_head && pose->have[slot] && relative(pose->head, pose->bones[slot], now);
 }
 
-/* Movement of a bone from rest along a head direction (metres), or 0. */
-static float moved_along(const vrd_avatar *avatar, const vrd_pose *pose, uint32_t index, const float dir[3], int *ok)
+/* How long the face has been on stage decides how fast neutral values are learned. */
+static int learning(const vrd_face *face)
 {
-    float now[12], d[3];
-    const float *rest;
-    if (!face_bone(avatar, pose, index, now, &rest))
-        return 0;
-    d[0] = now[9] - rest[9];
-    d[1] = now[10] - rest[10];
-    d[2] = now[11] - rest[11];
-    *ok = 1;
-    return dot3(d, dir);
+    return face->time < 3.0f;
 }
 
-/* How far an eye's lids close: lid rotation, lid movement and the rims coming together. */
-static void eye_signals(vrd_face *face, const vrd_avatar *avatar, const vrd_pose *pose, int right)
+/*
+ * The neutral value of a measurement, learned while the performer is on stage: it moves toward
+ * each new value at a limited speed, so it settles where the face spends most of its time and
+ * a blink or a short expression hardly moves it. up/down: speed (per second) when the value is
+ * above/below it; the first seconds learn ten times as fast.
+ */
+static float learn(vrd_face *face, int b, float value, float up, float down, float dt)
 {
-    uint32_t lid_a = right ? VRD_BONE_EYELID_R_A : VRD_BONE_EYELID_L_A;
-    uint32_t lid_b = right ? VRD_BONE_EYELID_R_B : VRD_BONE_EYELID_L_B;
-    uint32_t rim_u = right ? VRD_BONE_MABU_R_U : VRD_BONE_MABU_L_U;
-    uint32_t rim_d = right ? VRD_BONE_MABU_R_D : VRD_BONE_MABU_L_D;
-    float now[12], other[12], angle = 0, move = 0, rim = 0;
-    const float *rest, *rest_other;
+    float d, speed;
+    if (!face->has_base[b])
+    {
+        face->base[b] = value;
+        face->has_base[b] = 1;
+        return value;
+    }
+    d = value - face->base[b];
+    speed = (d > 0 ? up : down) * (learning(face) ? 10 : 1) * dt;
+    face->base[b] += clampf(d, -speed, speed);
+    return face->base[b];
+}
 
-    if (face_bone(avatar, pose, lid_a, now, &rest))
+/* The same for a rotation (axis rows): an average that follows slowly, slower still when far. */
+static void learn_rotation(float base[9], int *has, const float now[9], float dt, float near_time, float far_time,
+                           float near_angle, int fast)
+{
+    float t, a;
+    int k;
+    if (!*has)
     {
-        float d[3] = {now[9] - rest[9], now[10] - rest[10], now[11] - rest[11]};
-        angle += rotation_angle(now, rest);
-        move += length3(d);
+        memcpy(base, now, 9 * sizeof(float));
+        *has = 1;
+        return;
     }
-    if (face_bone(avatar, pose, lid_b, now, &rest))
-    {
-        float d[3] = {now[9] - rest[9], now[10] - rest[10], now[11] - rest[11]};
-        angle += rotation_angle(now, rest);
-        move += length3(d);
-    }
-    if (face_bone(avatar, pose, rim_u, now, &rest) && face_bone(avatar, pose, rim_d, other, &rest_other))
-    {
-        float g[3] = {now[9] - other[9], now[10] - other[10], now[11] - other[11]};
-        float g0[3] = {rest[9] - rest_other[9], rest[10] - rest_other[10], rest[11] - rest_other[11]};
-        rim = length3(g0) - length3(g);
-        if (rim < 0)
-            rim = 0;
-    }
-
-    face->signal[right ? VRD_SIG_LID_ANGLE_R : VRD_SIG_LID_ANGLE_L] = angle;
-    face->signal[right ? VRD_SIG_LID_MOVE_R : VRD_SIG_LID_MOVE_L] = move;
-    face->signal[right ? VRD_SIG_RIM_R : VRD_SIG_RIM_L] = rim;
+    t = rotation_angle(now, base) < near_angle ? near_time : far_time;
+    if (fast)
+        t = 0.5f;
+    a = 1 - expf(-clampf(dt, 0, 0.25f) / t);
+    for (k = 0; k < 9; k++)
+        base[k] += (now[k] - base[k]) * a;
+    orthonormalize(base);
 }
 
 /* 0..1 from a signal and the largest value seen (never below its floor), with a small dead zone. */
 static float normalized(vrd_face *face, int slot)
 {
     float v = face->signal[slot];
+    if (!isfinite(v) || v < 0)
+        v = 0;
     if (v > face->range[slot])
         face->range[slot] = v;
     return clampf((v / face->range[slot] - 0.15f) / 0.75f, 0, 1);
@@ -608,20 +696,17 @@ static float normalized(vrd_face *face, int slot)
 
 /* Smallest movement each signal must reach before it counts as fully on (radians or metres). */
 static const float g_signal_floor[VRD_SIG_COUNT] = {
-    0.35f, 0.35f, 0.004f, 0.004f, /* lid angle, lid movement */
-    0.004f, 0.004f,               /* rims */
-    0.004f, 0.004f,               /* mouth corners up, down */
-    0.004f, 0.004f,               /* brows up, down */
-    0.35f, 0.25f,                 /* gaze yaw, pitch */
-    1, 1
-};
+    0.35f, 0.35f,   /* lid rotation */
+    0.003f, 0.003f, /* lashes down */
+    0.003f, 0.003f, /* rims together */
+    0.004f, 0.004f, /* mouth corners up, down */
+    0.004f, 0.004f, /* brows up, down */
+    0.35f, 0.25f,   /* gaze yaw, pitch */
+    1, 1};
 
 void vrd_face_reset(vrd_face *face)
 {
-    int k;
-    face->mouth.initialized = 0;
-    for (k = 0; k < VRD_SHAPES; k++)
-        face->target[k] = 0;
+    memset(face, 0, sizeof(*face));
 }
 
 static int has(const vrd_avatar *avatar, int shape)
@@ -629,11 +714,123 @@ static int has(const vrd_avatar *avatar, int shape)
     return (avatar->shape_mask >> shape) & 1;
 }
 
+/* How far one eye closes: lid rotation, lashes coming down, rims coming together. */
+static float eye_closure(vrd_face *face, const vrd_pose *pose, int right, float dt)
+{
+    int lid_a = right ? VRD_P_LID_RA : VRD_P_LID_LA, lid_b = right ? VRD_P_LID_RB : VRD_P_LID_LB;
+    int rim_u = right ? VRD_P_RIM_RU : VRD_P_RIM_LU, rim_d = right ? VRD_P_RIM_RD : VRD_P_RIM_LD;
+    int lash = right ? VRD_P_LASH_R : VRD_P_LASH_L;
+    int sig_angle = right ? VRD_SIG_LID_ANGLE_R : VRD_SIG_LID_ANGLE_L;
+    int sig_lash = right ? VRD_SIG_LASH_R : VRD_SIG_LASH_L, sig_rim = right ? VRD_SIG_RIM_R : VRD_SIG_RIM_L;
+    float now[12], other[12], angle = 0, a, b, c;
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        int slot = i ? lid_b : lid_a, which = (right ? 2 : 0) + i;
+        if (!pose_bone(pose, slot, now))
+            continue;
+        learn_rotation(face->lid_base[which], &face->has_lid_base[which], now, dt, 8.0f, 60.0f, 0.2f, learning(face));
+        a = rotation_angle(now, face->lid_base[which]);
+        if (a > angle)
+            angle = a;
+    }
+    face->signal[sig_angle] = angle;
+
+    face->signal[sig_lash] = 0;
+    if (pose_bone(pose, lash, now))
+    {
+        float y = dot3(now + 9, face->up);
+        /* open is the higher position: learn it from above faster than from below */
+        float base = learn(face, right ? VRD_B_LASH_R : VRD_B_LASH_L, y, 0.0015f, 0.0003f, dt);
+        face->signal[sig_lash] = base - y;
+    }
+
+    face->signal[sig_rim] = 0;
+    if (pose_bone(pose, rim_u, now) && pose_bone(pose, rim_d, other))
+    {
+        float g[3] = {now[9] - other[9], now[10] - other[10], now[11] - other[11]};
+        float gap = length3(g);
+        float base = learn(face, right ? VRD_B_RIM_R : VRD_B_RIM_L, gap, 0.0015f, 0.0003f, dt);
+        face->signal[sig_rim] = base - gap;
+    }
+
+    a = normalized(face, sig_angle);
+    b = normalized(face, sig_lash);
+    c = normalized(face, sig_rim);
+    a = a > b ? a : b;
+    return a > c ? a : c;
+}
+
+/*
+ * An eye's turn from its neutral direction, in the head's frame (rows), and as object-space
+ * (M - I) for the avatar's eye vertices. Returns 0 if the game gave no eye bone.
+ */
+static int eye_turn(vrd_face *face, const vrd_pose *pose, const vrd_avatar *avatar, int side, float dt,
+                    float turn_head[9], float out[9])
+{
+    float now[12], g[9], t[9], m[9];
+    float *base = face->eye_base[side];
+    int i, j, k;
+
+    memset(out, 0, 9 * sizeof(float));
+    if (!pose_bone(pose, side ? VRD_P_EYE_R : VRD_P_EYE_L, now))
+        return 0;
+    learn_rotation(base, &face->has_eye_base[side], now, dt, 10.0f, 30.0f, 0.1f, learning(face));
+
+    /* now = base * G  ->  G = base^T * now (rotations: inverse = transpose) */
+    for (i = 0; i < 3; i++)
+        for (j = 0; j < 3; j++)
+        {
+            g[i * 3 + j] = 0;
+            for (k = 0; k < 3; k++)
+                g[i * 3 + j] += base[k * 3 + i] * now[k * 3 + j];
+        }
+
+    /* At most 30 degrees: scale the turn down past it. */
+    {
+        float identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        float angle = rotation_angle(g, identity);
+        if (angle > 0.52f)
+        {
+            float s = 0.52f / angle;
+            for (k = 0; k < 9; k++)
+                g[k] = identity[k] + (g[k] - identity[k]) * s;
+            orthonormalize(g);
+        }
+    }
+    memcpy(turn_head, g, sizeof(g));
+
+    if (!avatar->has_eyes)
+        return 1;
+    /* object space: M = H^T * G * H, with H the head's rest rotation (object = head * H) */
+    {
+        const float *h = avatar->head_rot;
+        for (i = 0; i < 3; i++)
+            for (j = 0; j < 3; j++)
+            {
+                t[i * 3 + j] = 0;
+                for (k = 0; k < 3; k++)
+                    t[i * 3 + j] += h[k * 3 + i] * g[k * 3 + j];
+            }
+        for (i = 0; i < 3; i++)
+            for (j = 0; j < 3; j++)
+            {
+                m[i * 3 + j] = 0;
+                for (k = 0; k < 3; k++)
+                    m[i * 3 + j] += t[i * 3 + k] * h[k * 3 + j];
+            }
+    }
+    for (k = 0; k < 9; k++)
+        out[k] = m[k] - ((k % 4) == 0 ? 1.0f : 0.0f);
+    return 1;
+}
+
 void vrd_face_update(vrd_face *face, const vrd_avatar *avatar, const vrd_pose *pose, float dt)
 {
-    float out[VRD_SHAPES] = {0};
-    float blink_l = 0, blink_r = 0, smile, frown, brow_up, brow_down, open = 0, closed, happy = 0;
-    int k, ok;
+    float out[VRD_STATE] = {0};
+    float blink_l, blink_r, smile, frown, brow_up, brow_down, open = 0, closed, happy = 0;
+    int k;
 
     if (!face->initialized)
     {
@@ -642,86 +839,91 @@ void vrd_face_update(vrd_face *face, const vrd_avatar *avatar, const vrd_pose *p
             face->range[k] = g_signal_floor[k];
         face->initialized = 1;
     }
+    if (!(dt >= 0) || dt > 0.25f)
+        dt = 0.25f;
 
-    /* Mouth: the lip bones' gap and width (as before). */
+    /* Up in the head's frame: from the converter (exact), else from the head bone right now. */
+    if (avatar->face_bone_count > 0)
+        memcpy(face->up, avatar->up, sizeof(face->up));
+    else if (pose->have_head)
+    {
+        float h[16], len;
+        to_rows(pose->head, h);
+        face->up[0] = h[1];
+        face->up[1] = h[5];
+        face->up[2] = h[9];
+        len = length3(face->up);
+        if (len > 1e-6f)
+            for (k = 0; k < 3; k++)
+                face->up[k] /= len;
+    }
+
+    /* Mouth: the lip bones' gap and width. */
     {
         float u[12], d[12], l[12], r[12];
-        const float *rest;
-        if (face_bone(avatar, pose, VRD_BONE_KUTI_U, u, &rest) && face_bone(avatar, pose, VRD_BONE_KUTI_D, d, &rest) &&
-            face_bone(avatar, pose, VRD_BONE_KUTI_L, l, &rest) && face_bone(avatar, pose, VRD_BONE_KUTI_R, r, &rest))
+        if (pose_bone(pose, VRD_P_KUTI_U, u) && pose_bone(pose, VRD_P_KUTI_D, d) &&
+            pose_bone(pose, VRD_P_KUTI_L, l) && pose_bone(pose, VRD_P_KUTI_R, r))
         {
             float g[3] = {u[9] - d[9], u[10] - d[10], u[11] - d[11]};
             float w[3] = {l[9] - r[9], l[10] - r[10], l[11] - r[11]};
             face->signal[VRD_SIG_GAP] = length3(g);
             face->signal[VRD_SIG_WIDTH] = length3(w);
             vrd_mouth_update(&face->mouth, avatar, length3(g), length3(w), out);
+
+            /* Mouth corners up or down (relative to the lips' centre, so an open jaw doesn't count). */
+            {
+                float centre = (dot3(u + 9, face->up) + dot3(d + 9, face->up)) * 0.5f;
+                float corners = (dot3(l + 9, face->up) + dot3(r + 9, face->up)) * 0.5f - centre;
+                float base = learn(face, VRD_B_CORNERS, corners, 0.0003f, 0.0003f, dt);
+                face->signal[VRD_SIG_SMILE] = corners - base > 0 ? corners - base : 0;
+                face->signal[VRD_SIG_FROWN] = base - corners > 0 ? base - corners : 0;
+            }
         }
+        else
+            face->signal[VRD_SIG_SMILE] = face->signal[VRD_SIG_FROWN] = 0;
     }
     for (k = 0; k < VRD_VISEMES; k++)
         open += out[k];
 
-    /* Eyes: how far each closes. */
-    eye_signals(face, avatar, pose, 0);
-    eye_signals(face, avatar, pose, 1);
+    /* Brows up or down. */
     {
-        float a = normalized(face, VRD_SIG_LID_ANGLE_L), m = normalized(face, VRD_SIG_LID_MOVE_L), rim = normalized(face, VRD_SIG_RIM_L);
-        blink_l = a > m ? a : m;
-        blink_l = blink_l > rim ? blink_l : rim;
-        a = normalized(face, VRD_SIG_LID_ANGLE_R);
-        m = normalized(face, VRD_SIG_LID_MOVE_R);
-        rim = normalized(face, VRD_SIG_RIM_R);
-        blink_r = a > m ? a : m;
-        blink_r = blink_r > rim ? blink_r : rim;
-    }
-
-    /* Mouth corners up (smile) or down; brows up or down. */
-    {
-        float corners = 0, brows = 0;
-        int corner_count = 0, brow_count = 0;
-        ok = 0;
-        corners += moved_along(avatar, pose, VRD_BONE_KUTI_L, avatar->up, &ok);
-        corner_count += ok;
-        ok = 0;
-        corners += moved_along(avatar, pose, VRD_BONE_KUTI_R, avatar->up, &ok);
-        corner_count += ok;
-        ok = 0;
-        brows += moved_along(avatar, pose, VRD_BONE_MAYU_L, avatar->up, &ok);
-        brow_count += ok;
-        ok = 0;
-        brows += moved_along(avatar, pose, VRD_BONE_MAYU_R, avatar->up, &ok);
-        brow_count += ok;
-        if (corner_count)
-            corners /= corner_count;
-        if (brow_count)
-            brows /= brow_count;
-        face->signal[VRD_SIG_SMILE] = corners > 0 ? corners : 0;
-        face->signal[VRD_SIG_FROWN] = corners < 0 ? -corners : 0;
-        face->signal[VRD_SIG_BROW_UP] = brows > 0 ? brows : 0;
-        face->signal[VRD_SIG_BROW_DOWN] = brows < 0 ? -brows : 0;
+        float l[12], r[12];
+        if (pose_bone(pose, VRD_P_BROW_L, l) && pose_bone(pose, VRD_P_BROW_R, r))
+        {
+            float brows = (dot3(l + 9, face->up) + dot3(r + 9, face->up)) * 0.5f;
+            float base = learn(face, VRD_B_BROWS, brows, 0.0003f, 0.0003f, dt);
+            face->signal[VRD_SIG_BROW_UP] = brows - base > 0 ? brows - base : 0;
+            face->signal[VRD_SIG_BROW_DOWN] = base - brows > 0 ? base - brows : 0;
+        }
+        else
+            face->signal[VRD_SIG_BROW_UP] = face->signal[VRD_SIG_BROW_DOWN] = 0;
     }
     smile = normalized(face, VRD_SIG_SMILE);
     frown = normalized(face, VRD_SIG_FROWN);
     brow_up = normalized(face, VRD_SIG_BROW_UP);
     brow_down = normalized(face, VRD_SIG_BROW_DOWN);
 
-    /* Gaze, for avatars whose eyes look with blend shapes (bone eyes follow the eye bones). */
+    /* Eyes: how far each closes. */
+    blink_l = eye_closure(face, pose, 0, dt);
+    blink_r = eye_closure(face, pose, 1, dt);
+
+    /* Gaze: the eye vertices turn with the game's eyes; avatars with look shapes use those too. */
     {
-        float yaw = 0, pitch = 0;
+        float yaw = 0, pitch = 0, g[9];
         int eyes = 0, e;
         for (e = 0; e < 2; e++)
         {
-            float now[12], f[3], turned[3];
-            const float *rest;
-            int i;
-            if (!face_bone(avatar, pose, e ? VRD_BONE_EYE_R : VRD_BONE_EYE_L, now, &rest))
+            if (!eye_turn(face, pose, avatar, e, dt, g, out + VRD_STATE_EYE(e)))
                 continue;
-            /* forward in rest-bone coordinates, then out through the current bone */
-            for (i = 0; i < 3; i++)
-                f[i] = dot3(avatar->forward, rest + i * 3);
-            for (i = 0; i < 3; i++)
-                turned[i] = f[0] * now[i] + f[1] * now[3 + i] + f[2] * now[6 + i];
-            yaw += atan2f(dot3(turned, avatar->left), dot3(turned, avatar->forward));
-            pitch += atan2f(dot3(turned, avatar->up), dot3(turned, avatar->forward));
+            /* where the head's forward ends up */
+            {
+                float f[3];
+                int i;
+                for (i = 0; i < 3; i++)
+                    f[i] = avatar->forward[0] * g[i] + avatar->forward[1] * g[3 + i] + avatar->forward[2] * g[6 + i];
+                yaw += atan2f(dot3(f, avatar->left), dot3(f, avatar->forward));
+                pitch += atan2f(dot3(f, face->up), dot3(f, avatar->forward));
+            }
             eyes++;
         }
         if (eyes)
@@ -776,5 +978,8 @@ void vrd_face_update(vrd_face *face, const vrd_avatar *avatar, const vrd_pose *p
 
     for (k = 0; k < VRD_SHAPES; k++)
         face->target[k] = has(avatar, k) ? clampf(out[k], 0, 1) : 0;
+    for (k = VRD_SHAPES; k < VRD_STATE; k++)
+        face->target[k] = isfinite(out[k]) ? out[k] : 0;
     vrd_smooth(face->weights, face->target, dt);
+    face->time += dt;
 }

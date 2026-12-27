@@ -90,6 +90,11 @@ public sealed class ConvertResult
     /// <summary>World up, the stock character's forward and its left side, in the head bone's frame.</summary>
     public Vector3 HeadUp = Vector3.UnitY, HeadForward = Vector3.UnitZ, HeadLeft = Vector3.UnitX;
 
+    /// <summary>The game head bone's rotation at rest (rows), the avatar's eye centres, and whether eye vertices turn.</summary>
+    public float[] HeadRotation = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    public Vector3[] EyeCenters = new Vector3[2];
+    public bool HasEyeVertices;
+
     /// <summary>Stock lip bones at bind pose (mouth closed): upper-lower lip gap and corner-to-corner width.</summary>
     public float MouthRestGap;
     public float MouthRestWidth;
@@ -126,6 +131,7 @@ public sealed class MorphMesh
     public Vector3[] Positions;
     public int[] Vertices;
     public Vector3[][] Deltas; // [shape][morphed vertex], null when the avatar lacks the shape
+    public List<(int Slot, int Side, float Weight)> Eyes = new(); // morphed vertices that turn with an eye
 }
 
 /// <summary>A stock face bone at rest: its game bone index and its matrix in the head bone's frame (row vectors).</summary>
@@ -198,6 +204,9 @@ public sealed class AvatarConverter
 
     // Lip sync: per primitive, [viseme][vertex] displacement in DIVA space (null entries: none).
     private readonly Dictionary<VrmPrimitive, Vector3[][]> mVisemeDeltas = new();
+
+    /// <summary>Per primitive vertex: which eye it turns with (0 left, 1 right, -1 none) and how much.</summary>
+    private readonly Dictionary<VrmPrimitive, (int Side, float Weight)[]> mEyeWeights = new();
 
     public AvatarConverter(VrmModel model, GameData game, ConvertOptions options, Action<string> log = null)
     {
@@ -1164,6 +1173,81 @@ public sealed class AvatarConverter
 
     // ------------------------------------------------------------------ lip sync
 
+    /// <summary>
+    /// Eyes the game cannot turn through a bone (the stock face has no eye bone the avatar's eyes
+    /// could follow) are turned by VRoidDiva.dll: the vertices skinned to the avatar's eye bones
+    /// turn about the eye's centre by as much as the game's eye bone turns, which is what the eye
+    /// bone itself would do. Avatars whose eyes look with blend shapes use those instead.
+    /// </summary>
+    private void BuildEyeVertices()
+    {
+        if (mModel.LooksWithExpressions)
+            return;
+        var eyes = new[] { mModel.Human("leftEye"), mModel.Human("rightEye") };
+        var found = new int[2];
+        for (int side = 0; side < 2; side++)
+        {
+            if (eyes[side] < 0)
+                continue;
+            // An eye bone that already follows a stock eye bone turns by itself.
+            if (mExByName.TryGetValue(side == 0 ? "vrd_leftEye" : "vrd_rightEye", out var ex) && ex.Block is ConstraintBlock)
+                eyes[side] = -1;
+            else
+                mResult.EyeCenters[side] = ToDiva(VrmWorld(eyes[side]));
+        }
+
+        if (eyes[0] < 0 && eyes[1] < 0)
+            return;
+
+        // Bones under an eye bone (VRoid has none, other tools sometimes do) turn with it.
+        int SideOf(int node)
+        {
+            for (int n = node, depth = 0; n >= 0 && depth < 64; n = mModel.Nodes[n].Parent, depth++)
+            {
+                if (n == eyes[0])
+                    return 0;
+                if (n == eyes[1])
+                    return 1;
+            }
+            return -1;
+        }
+
+        foreach (var primitive in mModel.Primitives)
+        {
+            if (primitive.Joints == null || primitive.Weights == null)
+                continue;
+            var weights = new (int Side, float Weight)[primitive.Positions.Length];
+            bool any = false;
+            for (int v = 0; v < weights.Length; v++)
+            {
+                weights[v] = (-1, 0);
+                var sum = new float[2];
+                for (int k = 0; k < 4; k++)
+                {
+                    int joint = primitive.Joints[v * 4 + k];
+                    if (joint < 0 || primitive.Weights[v * 4 + k] <= 0)
+                        continue;
+                    int side = SideOf(joint);
+                    if (side >= 0)
+                        sum[side] += primitive.Weights[v * 4 + k];
+                }
+                int best = sum[0] >= sum[1] ? 0 : 1;
+                if (sum[best] > 0.01f)
+                {
+                    weights[v] = (best, Math.Min(1, sum[best]));
+                    found[best]++;
+                    any = true;
+                }
+            }
+            if (any)
+                mEyeWeights[primitive] = weights;
+        }
+
+        mResult.HasEyeVertices = mEyeWeights.Count > 0;
+        mLog($"Eyes: {found[0]} + {found[1]} vertices turn with the game's eyes" +
+             (mEyeWeights.Count == 0 ? " (none found: the eyes stay still)" : ""));
+    }
+
     /// <summary>Game bone indices (mot_bone_index, Mega Mix+) of the face bones the runtime reads.</summary>
     public static readonly (int Index, string[] Names)[] FaceBoneIndices =
     {
@@ -1280,7 +1364,7 @@ public sealed class AvatarConverter
             mResult.MouthRestWidth = Vector3.Distance(left.Position, right.Position);
 
         // The stock face at rest, in the head's frame (axes normalised), and the head's directions.
-        var head = Ref("j_kao_wj");
+        var head = Ref("j_kao_wj") ?? Ref("kl_kao") ?? Ref("cl_kao");
         if (head != null && Matrix4x4.Invert(head.BindPose, out var inverseHead))
         {
             foreach (var (index, names) in FaceBoneIndices)
@@ -1304,6 +1388,12 @@ public sealed class AvatarConverter
             mResult.HeadUp = Local(Vector3.UnitY);
             mResult.HeadForward = Local(new Vector3(0, 0, facing));
             mResult.HeadLeft = Local(new Vector3(leftSide, 0, 0));
+
+            var hx = Vector3.Normalize(new Vector3(head.BindPose.M11, head.BindPose.M12, head.BindPose.M13));
+            var hy = Vector3.Normalize(new Vector3(head.BindPose.M21, head.BindPose.M22, head.BindPose.M23));
+            var hz = Vector3.Cross(hx, hy);
+            mResult.HeadRotation = new[] { hx.X, hx.Y, hx.Z, hy.X, hy.Y, hy.Z, hz.X, hz.Y, hz.Z };
+            BuildEyeVertices();
         }
 
         mResult.LipSync = true;
@@ -1491,6 +1581,7 @@ public sealed class AvatarConverter
         // Final influences per vertex (skin bone index, weight), max 4.
         var influences = new (int Bone, float Weight)[count][];
         mVisemeDeltas.TryGetValue(primitive, out var visemeDeltas);
+        mEyeWeights.TryGetValue(primitive, out var eyeWeights);
 
         for (int v = 0; v < count; v++)
         {
@@ -1611,8 +1702,8 @@ public sealed class AvatarConverter
                 mesh.BlendIndices[i] = new Vector4Int(b[0], b[1], b[2], b[3]);
             }
 
-            if (visemeDeltas != null)
-                AddMorphMesh(mesh, vertexOrder, visemeDeltas);
+            if (visemeDeltas != null || eyeWeights != null)
+                AddMorphMesh(mesh, vertexOrder, visemeDeltas, eyeWeights);
 
             mesh.SubMeshes.Add(new SubMesh
             {
@@ -1629,13 +1720,14 @@ public sealed class AvatarConverter
         }
     }
 
-    private void AddMorphMesh(Mesh mesh, List<uint> vertexOrder, Vector3[][] visemeDeltas)
+    private void AddMorphMesh(Mesh mesh, List<uint> vertexOrder, Vector3[][] visemeDeltas, (int Side, float Weight)[] eyeWeights)
     {
         var vertices = new List<int>();
         for (int i = 0; i < vertexOrder.Count; i++)
         {
             uint v = vertexOrder[i];
-            if (visemeDeltas.Any(x => x != null && x[v].LengthSquared() > 1e-12f))
+            if ((visemeDeltas != null && visemeDeltas.Any(x => x != null && x[v].LengthSquared() > 1e-12f)) ||
+                (eyeWeights != null && eyeWeights[v].Side >= 0))
                 vertices.Add(i);
         }
 
@@ -1652,11 +1744,21 @@ public sealed class AvatarConverter
 
         for (int k = 0; k < MorphMesh.ShapeCount; k++)
         {
-            if (visemeDeltas[k] == null)
+            if (visemeDeltas?[k] == null)
                 continue;
             morph.Deltas[k] = new Vector3[vertices.Count];
             for (int j = 0; j < vertices.Count; j++)
                 morph.Deltas[k][j] = visemeDeltas[k][vertexOrder[vertices[j]]];
+        }
+
+        if (eyeWeights != null)
+        {
+            for (int j = 0; j < vertices.Count; j++)
+            {
+                var (side, weight) = eyeWeights[vertexOrder[vertices[j]]];
+                if (side >= 0)
+                    morph.Eyes.Add((j, side, weight));
+            }
         }
 
         mResult.Morphs.Add(morph);

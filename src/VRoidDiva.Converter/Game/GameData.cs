@@ -513,16 +513,16 @@ public sealed class GameData : IDisposable
         // and EX nodes are added as reference only, without replacing any costume bone.
         if (HeadItem != null)
         {
+            // Also when the head item's object set is part of the costume: only its reference
+            // objects were read then, not the face.
             foreach (string name in ObjectSetsOf(ItemTable, HeadItem))
             {
-                if (objsetNames.Contains(name, StringComparer.OrdinalIgnoreCase))
-                    continue;
                 foreach (var set in LoadObjectSets(name))
                     FaceBones.AddRange(AddMissingBones(set, null));
             }
         }
 
-        log?.Invoke($"Face bones: {FaceBones.Count} from the face object" +
+        log?.Invoke($"Face bones: {FaceBones.Count} from the face object ({string.Join(", ", FaceBones.Take(40))})" +
                     $" (eyes: {string.Join(", ", FaceBones.Where(x => x.Contains("eye", StringComparison.OrdinalIgnoreCase) && !x.Contains("lid") && !x.Contains("lash")).DefaultIfEmpty("none"))})");
 
         LoadSkeleton(log);

@@ -262,14 +262,16 @@ static void load_morphs(void)
             }
             if (vrd_load(bytes, size, &g_avatars[g_avatar_count]) == 0)
             {
-                runtime_log("loaded %ls: item %d, %u meshes with blend shapes (shapes 0x%x), %u stock face bones",
+                runtime_log("loaded %ls: item %d, %u meshes with blend shapes (shapes 0x%x), %u stock face bones, eyes %s",
                             data.cFileName, g_avatars[g_avatar_count].item_number, g_avatars[g_avatar_count].mesh_count,
-                            g_avatars[g_avatar_count].shape_mask, g_avatars[g_avatar_count].face_bone_count);
+                            g_avatars[g_avatar_count].shape_mask, g_avatars[g_avatar_count].face_bone_count,
+                            g_avatars[g_avatar_count].has_eyes ? "turn with the game's eyes" : "not turned");
                 {
                     uint32_t m;
                     for (m = 0; m < g_avatars[g_avatar_count].mesh_count; m++)
-                        runtime_log("  face mesh %u: %u vertices, %u move", m, g_avatars[g_avatar_count].meshes[m].vertex_count,
-                                    g_avatars[g_avatar_count].meshes[m].morph_count);
+                        runtime_log("  face mesh %u: %u vertices, %u move (%u with the eyes)", m,
+                                    g_avatars[g_avatar_count].meshes[m].vertex_count, g_avatars[g_avatar_count].meshes[m].morph_count,
+                                    g_avatars[g_avatar_count].meshes[m].eye_count);
                 }
                 g_avatar_count++;
             }
@@ -306,7 +308,7 @@ typedef struct buffer_copy
     int fake_ready;
     uint8_t fake[DX_BUFFER_SIZE]; /* stands in for the game's dx_buffer in this performer's draws */
     void *p_dx;                   /* the game's p_dx_buffer: one pointer, to fake */
-    float applied[MAX_MESHES_PER_BUFFER][VRD_SHAPES];
+    float applied[MAX_MESHES_PER_BUFFER][VRD_STATE];
 } buffer_copy;
 
 /*
@@ -322,7 +324,7 @@ typedef struct tracked_buffer
     uint8_t *full; /* dynamic only: the whole buffer as created */
     int mesh_count;
     tracked_mesh meshes[MAX_MESHES_PER_BUFFER];
-    float applied[MAX_MESHES_PER_BUFFER][VRD_SHAPES];
+    float applied[MAX_MESHES_PER_BUFFER][VRD_STATE];
     int updates;
     int filled; /* dynamic: the whole buffer has been written once */
     int primary; /* performer whose face the buffer itself shows (-1: none) */
@@ -845,8 +847,8 @@ static void update_faces(float dt)
 
         memset(&pose, 0, sizeof(pose));
         pose.have_head = bone_matrix((void *)rob, VRD_BONE_HEAD, pose.head);
-        for (k = 0; k < (int)avatar->face_bone_count; k++)
-            pose.have[k] = bone_matrix((void *)rob, (int)avatar->face_bones[k].index, pose.bones[k]);
+        for (k = 0; k < VRD_POSE_BONES; k++)
+            pose.have[k] = bone_matrix((void *)rob, (int)vrd_pose_bone_index[k], pose.bones[k]);
         vrd_face_update(&p->face, avatar, &pose, dt);
 
         {
@@ -868,15 +870,25 @@ static void update_faces(float dt)
                 const float *g = p->face.signal, *w = p->face.weights;
                 p->log_time = 0;
                 p->log_count++;
-                runtime_log("  performer %d face: lips gap %.4f width %.4f; lids %.2f/%.2f rad, %.4f/%.4f m, rims %.4f/%.4f; "
-                            "corners %+.4f; brows %+.4f; gaze %+.2f/%+.2f rad -> A %.2f I %.2f U %.2f E %.2f O %.2f "
+                runtime_log("  performer %d face: lips gap %.4f width %.4f; lids %.2f/%.2f rad, lashes %+.4f/%+.4f m, rims %+.4f/%+.4f m; "
+                            "corners %+.4f; brows %+.4f; eyes %+.2f/%+.2f rad -> A %.2f I %.2f U %.2f E %.2f O %.2f "
                             "blink %.2f L %.2f R %.2f happy %.2f angry %.2f sad %.2f relaxed %.2f surprised %.2f",
                             i, g[VRD_SIG_GAP], g[VRD_SIG_WIDTH], g[VRD_SIG_LID_ANGLE_L], g[VRD_SIG_LID_ANGLE_R],
-                            g[VRD_SIG_LID_MOVE_L], g[VRD_SIG_LID_MOVE_R], g[VRD_SIG_RIM_L], g[VRD_SIG_RIM_R],
+                            g[VRD_SIG_LASH_L], g[VRD_SIG_LASH_R], g[VRD_SIG_RIM_L], g[VRD_SIG_RIM_R],
                             g[VRD_SIG_SMILE] - g[VRD_SIG_FROWN], g[VRD_SIG_BROW_UP] - g[VRD_SIG_BROW_DOWN],
                             g[VRD_SIG_YAW], g[VRD_SIG_PITCH], w[VRD_A], w[VRD_I], w[VRD_U], w[VRD_E], w[VRD_O],
                             w[VRD_BLINK], w[VRD_BLINK_L], w[VRD_BLINK_R], w[VRD_HAPPY], w[VRD_ANGRY], w[VRD_SAD],
                             w[VRD_RELAXED], w[VRD_SURPRISED]);
+                if (p->log_count == 1)
+                {
+                    char found[128];
+                    size_t used = 0;
+                    for (k = 0; k < VRD_POSE_BONES && used < sizeof(found) - 6; k++)
+                        used += (size_t)_snprintf(found + used, sizeof(found) - used, "%c", pose.have[k] ? '+' : '-');
+                    found[sizeof(found) - 1] = 0;
+                    runtime_log("  performer %d face bones from the game (eyes, lids, rims, lashes, brows, lips): head %s, %s; "
+                                "eye vertices %s", i, pose.have_head ? "yes" : "no", found, avatar->has_eyes ? "yes" : "no");
+                }
             }
         }
     }
@@ -894,7 +906,7 @@ static int primary_performer(const vrd_avatar *avatar)
     return -1;
 }
 
-static const float g_no_weights[VRD_SHAPES];
+static const float g_no_weights[VRD_STATE];
 
 static const float *weights_for(int performer_index)
 {
@@ -904,7 +916,7 @@ static const float *weights_for(int performer_index)
 static int weights_changed(const float *a, const float *b)
 {
     int k;
-    for (k = 0; k < VRD_SHAPES; k++)
+    for (k = 0; k < VRD_STATE; k++)
     {
         if (fabsf(a[k] - b[k]) >= 0.002f)
             return 1;

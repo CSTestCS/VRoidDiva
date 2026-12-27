@@ -82,7 +82,7 @@ static void test_find_and_apply(size_t stride, size_t position_offset, size_t pr
     vrd_match match;
     size_t size = prefix + stride * N, begin, end, i;
     unsigned char *buffer = malloc(size), *out;
-    float weights[VRD_SHAPES] = {0.5f, 0, 0, 0, 0.25f};
+    float weights[VRD_STATE] = {0.5f, 0, 0, 0, 0.25f};
 
     CHECK(vrd_load(file.data, file.size, &avatar) == 0);
     CHECK(avatar.item_number == 8003 && avatar.mesh_count == 1 && avatar.object_set_id == 3817);
@@ -178,7 +178,7 @@ static void test_mouth(void)
 
     /* Smoothing reaches the target within a few frames at 60 fps. */
     {
-        float cur[VRD_SHAPES] = {0}, target[VRD_SHAPES] = {1, 0, 0, 0, 0};
+        float cur[VRD_STATE] = {0}, target[VRD_STATE] = {1, 0, 0, 0, 0};
         for (frame = 0; frame < 10; frame++)
             vrd_smooth(cur, target, 1.0f / 60);
         CHECK(cur[0] > 0.95f);
@@ -247,13 +247,13 @@ static void test_real_file(const char *path)
 
 /* ------------------------------------------------------------------ face (version 4) */
 
-/* A version 4 file: rest face bones at identity rotation, a mesh with every shape. */
-static writer make_face_file(const unsigned *bones, const float (*rest_pos)[3], int bone_count, unsigned mask)
+/* A version 5 file: identity head, a mesh with every shape whose vertex 3 turns with the left eye. */
+static writer make_face_file(unsigned mask)
 {
     writer w = {0};
     int i, k;
     put_u32(&w, 0x4D445256u);
-    put_u32(&w, 4);
+    put_u32(&w, 5);
     put_u32(&w, 8003);
     put_u32(&w, 3);
     put_f32(&w, 0.004f);
@@ -263,15 +263,15 @@ static writer make_face_file(const unsigned *bones, const float (*rest_pos)[3], 
     put_f32(&w, 0); put_f32(&w, 1); put_f32(&w, 0); /* up */
     put_f32(&w, 0); put_f32(&w, 0); put_f32(&w, 1); /* forward */
     put_f32(&w, 1); put_f32(&w, 0); put_f32(&w, 0); /* left */
-    put_u32(&w, (unsigned)bone_count);
-    for (i = 0; i < bone_count; i++)
-    {
-        put_u32(&w, bones[i]);
-        put_f32(&w, 1); put_f32(&w, 0); put_f32(&w, 0);
-        put_f32(&w, 0); put_f32(&w, 1); put_f32(&w, 0);
-        put_f32(&w, 0); put_f32(&w, 0); put_f32(&w, 1);
-        put(&w, rest_pos[i], 12);
-    }
+    put_u32(&w, 1);                                  /* eye vertices turn */
+    for (i = 0; i < 9; i++)
+        put_f32(&w, (i % 4) == 0 ? 1.0f : 0.0f);     /* head rest rotation */
+    put_f32(&w, 3); put_f32(&w, 1); put_f32(&w, 1);  /* left eye centre */
+    put_f32(&w, -3); put_f32(&w, 1); put_f32(&w, 1); /* right eye centre */
+    put_u32(&w, 1);                                  /* one stock face bone at rest (kept, unused) */
+    put_u32(&w, VRD_BONE_KUTI_U);
+    for (i = 0; i < 12; i++)
+        put_f32(&w, i < 9 ? ((i % 4) == 0 ? 1.0f : 0.0f) : 0.01f);
     put_u32(&w, 1);
     put_u32(&w, 4);
     for (i = 0; i < 4; i++)
@@ -294,202 +294,252 @@ static writer make_face_file(const unsigned *bones, const float (*rest_pos)[3], 
             put_f32(&w, 0);
         }
     }
+    put_u32(&w, 1); /* eye vertices: slot 1 (vertex 3), left, weight 1 */
+    put_u32(&w, 1);
+    put_u32(&w, 0);
+    put_f32(&w, 1);
     put_u32(&w, 1234);
     put_u32(&w, 300);
     put_u32(&w, 0);
     return w;
 }
 
-/* Row-vector matrix: rotation by angle about X, then translation (head at the origin, identity). */
+/* Row-vector matrix: rotation by angle about X (or Y), then translation (head at the origin, identity). */
+static void bone_rot(float m[16], const float pos[3], float angle, int about_y)
+{
+    float c = cosf(angle), s = sinf(angle);
+    float rx[16] = {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, pos[0], pos[1], pos[2], 1};
+    float ry[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, pos[0], pos[1], pos[2], 1};
+    memcpy(m, about_y ? ry : rx, sizeof(rx));
+}
+
 static void bone_at(float m[16], const float pos[3], float angle_x)
 {
-    float c = cosf(angle_x), s = sinf(angle_x);
-    float r[16] = {1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, pos[0], pos[1], pos[2], 1};
-    memcpy(m, r, sizeof(r));
+    bone_rot(m, pos, angle_x, 0);
+}
+
+/* The game's face at its neutral pose, in the head's frame (brows sit 8 mm below the face object's rest). */
+static const float g_rest[VRD_POSE_BONES][3] = {
+    {0.03f, 0.05f, 0.07f}, {-0.03f, 0.05f, 0.07f},                                               /* eyes */
+    {0.03f, 0.05f, 0.08f}, {0.03f, 0.05f, 0.08f}, {-0.03f, 0.05f, 0.08f}, {-0.03f, 0.05f, 0.08f}, /* lids */
+    {0.03f, 0.042f, 0.08f}, {0.03f, 0.058f, 0.08f}, {-0.03f, 0.042f, 0.08f}, {-0.03f, 0.058f, 0.08f}, /* rims */
+    {0.03f, 0.06f, 0.085f}, {-0.03f, 0.06f, 0.085f},                                             /* lashes */
+    {0.03f, 0.062f, 0.085f}, {-0.03f, 0.062f, 0.085f},                                           /* brows */
+    {0.02f, -0.03f, 0.09f}, {-0.02f, -0.03f, 0.09f}, {0, -0.028f, 0.095f}, {0, -0.032f, 0.095f}}; /* lips */
+
+static void neutral(vrd_pose *pose)
+{
+    float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    int i;
+    memset(pose, 0, sizeof(*pose));
+    pose->have_head = 1;
+    memcpy(pose->head, identity, sizeof(identity));
+    for (i = 0; i < VRD_POSE_BONES; i++)
+    {
+        pose->have[i] = 1;
+        bone_at(pose->bones[i], g_rest[i], 0);
+    }
+}
+
+static void moved(vrd_pose *pose, int slot, float dy)
+{
+    float p[3] = {g_rest[slot][0], g_rest[slot][1] + dy, g_rest[slot][2]};
+    bone_at(pose->bones[slot], p, 0);
 }
 
 static void test_face(void)
 {
-    static const unsigned bones[] = {
-        VRD_BONE_EYELID_L_A, VRD_BONE_EYELID_R_A, VRD_BONE_KUTI_L, VRD_BONE_KUTI_R, VRD_BONE_KUTI_U, VRD_BONE_KUTI_D,
-        VRD_BONE_MAYU_L, VRD_BONE_MAYU_R, VRD_BONE_EYE_L, VRD_BONE_EYE_R};
-    static const float rest[][3] = {
-        {0.03f, 0.05f, 0.08f}, {-0.03f, 0.05f, 0.08f}, {0.02f, -0.03f, 0.09f}, {-0.02f, -0.03f, 0.09f},
-        {0, -0.028f, 0.095f}, {0, -0.032f, 0.095f}, {0.03f, 0.07f, 0.085f}, {-0.03f, 0.07f, 0.085f},
-        {0.03f, 0.05f, 0.07f}, {-0.03f, 0.05f, 0.07f}};
-    const int count = (int)(sizeof(bones) / sizeof(bones[0]));
     unsigned all = (1u << VRD_SHAPES) - 1;
-    writer file = make_face_file(bones, rest, count, all);
+    writer file = make_face_file(all);
     vrd_avatar avatar;
     vrd_face face;
     vrd_pose pose;
-    int i, frame, k;
-    float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    int frame, k;
 
     CHECK(vrd_load(file.data, file.size, &avatar) == 0);
-    CHECK(avatar.face_bone_count == (unsigned)count && avatar.shape_mask == all);
+    CHECK(avatar.shape_mask == all && avatar.has_eyes && avatar.meshes[0].eye_count == 1);
     CHECK(avatar.meshes[0].deltas[VRD_HAPPY] && avatar.meshes[0].deltas[VRD_HAPPY][0] > 0.0089f);
     CHECK(avatar.body_object_id == 1234 && avatar.table_count == 300);
-    CHECK(vrd_face_bone_slot(&avatar, VRD_BONE_MAYU_R) == 7 && vrd_face_bone_slot(&avatar, 0x99) == -1);
+    CHECK(avatar.eye_center[1][0] == -3 && avatar.face_bone_count == 1);
+    CHECK(vrd_face_bone_slot(&avatar, VRD_BONE_KUTI_U) == 0 && vrd_face_bone_slot(&avatar, 0x99) == -1);
 
     memset(&face, 0, sizeof(face));
-    memset(&pose, 0, sizeof(pose));
-    pose.have_head = 1;
-    memcpy(pose.head, identity, sizeof(identity));
-    for (i = 0; i < count; i++)
-    {
-        pose.have[i] = 1;
-        bone_at(pose.bones[i], rest[i], 0);
-    }
+    neutral(&pose);
 
 #define RUN(frames)                                  \
     for (frame = 0; frame < (frames); frame++)       \
         vrd_face_update(&face, &avatar, &pose, 1.0f / 60)
 
-    /* Neutral face: nothing. */
-    RUN(30);
-    for (k = 0; k < VRD_SHAPES; k++)
-        CHECK(face.weights[k] < 0.02f);
+    /* Neutral face for 4 seconds (its neutral values are learned): nothing shows. */
+    RUN(240);
+    for (k = 0; k < VRD_STATE; k++)
+        CHECK(fabsf(face.weights[k]) < 0.02f);
 
     /* Both eyelids rotate 40 degrees: a blink (with both one-eye shapes present, the shared one). */
-    bone_at(pose.bones[0], rest[0], 0.7f);
-    bone_at(pose.bones[1], rest[1], 0.7f);
+    bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0.7f);
+    bone_at(pose.bones[VRD_P_LID_RA], g_rest[VRD_P_LID_RA], 0.7f);
     RUN(20);
     CHECK(face.weights[VRD_BLINK] > 0.9f);
-    CHECK(face.weights[VRD_BLINK_L] < 0.05f && face.weights[VRD_BLINK_R] < 0.05f);
-    CHECK(face.weights[VRD_HAPPY] < 0.05f);
+    CHECK(face.weights[VRD_BLINK_L] < 0.05f && face.weights[VRD_BLINK_R] < 0.05f && face.weights[VRD_HAPPY] < 0.05f);
 
     /* Only the left eye: a wink with the left-eye shape. */
-    bone_at(pose.bones[1], rest[1], 0);
+    bone_at(pose.bones[VRD_P_LID_RA], g_rest[VRD_P_LID_RA], 0);
     RUN(20);
     CHECK(face.weights[VRD_BLINK_L] > 0.9f && face.weights[VRD_BLINK] < 0.05f && face.weights[VRD_BLINK_R] < 0.05f);
 
+    /* Eyes open, then closed by the rims and lashes only (no lid rotation): a blink. */
+    bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0);
+    RUN(20);
+    CHECK(face.weights[VRD_BLINK] < 0.05f && face.weights[VRD_BLINK_L] < 0.05f);
+    moved(&pose, VRD_P_RIM_LU, -0.008f);
+    moved(&pose, VRD_P_RIM_RU, -0.008f);
+    moved(&pose, VRD_P_LASH_L, -0.008f);
+    moved(&pose, VRD_P_LASH_R, -0.008f);
+    RUN(20);
+    CHECK(face.weights[VRD_BLINK] > 0.9f);
+    moved(&pose, VRD_P_RIM_LU, 0);
+    moved(&pose, VRD_P_RIM_RU, 0);
+    moved(&pose, VRD_P_LASH_L, 0);
+    moved(&pose, VRD_P_LASH_R, 0);
+
     /* Eyes closed and mouth corners up 6 mm: happy instead of a blink. */
-    bone_at(pose.bones[1], rest[1], 0.7f);
-    {
-        float up_l[3] = {rest[2][0], rest[2][1] + 0.006f, rest[2][2]}, up_r[3] = {rest[3][0], rest[3][1] + 0.006f, rest[3][2]};
-        bone_at(pose.bones[2], up_l, 0);
-        bone_at(pose.bones[3], up_r, 0);
-    }
+    bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0.7f);
+    bone_at(pose.bones[VRD_P_LID_RA], g_rest[VRD_P_LID_RA], 0.7f);
+    moved(&pose, VRD_P_KUTI_L, 0.006f);
+    moved(&pose, VRD_P_KUTI_R, 0.006f);
     RUN(40);
     CHECK(face.weights[VRD_HAPPY] > 0.85f);
     CHECK(face.weights[VRD_BLINK] < 0.1f && face.weights[VRD_RELAXED] < 0.1f);
 
     /* Eyes open with the smile: relaxed. */
-    bone_at(pose.bones[0], rest[0], 0);
-    bone_at(pose.bones[1], rest[1], 0);
+    bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0);
+    bone_at(pose.bones[VRD_P_LID_RA], g_rest[VRD_P_LID_RA], 0);
     RUN(40);
     CHECK(face.weights[VRD_RELAXED] > 0.85f && face.weights[VRD_HAPPY] < 0.1f && face.weights[VRD_BLINK] < 0.05f);
 
     /* Corners back, brows down 5 mm: angry. Brows up: surprised. Corners down: sad. */
-    bone_at(pose.bones[2], rest[2], 0);
-    bone_at(pose.bones[3], rest[3], 0);
-    {
-        float down_l[3] = {rest[6][0], rest[6][1] - 0.005f, rest[6][2]}, down_r[3] = {rest[7][0], rest[7][1] - 0.005f, rest[7][2]};
-        bone_at(pose.bones[6], down_l, 0);
-        bone_at(pose.bones[7], down_r, 0);
-    }
+    moved(&pose, VRD_P_KUTI_L, 0);
+    moved(&pose, VRD_P_KUTI_R, 0);
+    moved(&pose, VRD_P_BROW_L, -0.005f);
+    moved(&pose, VRD_P_BROW_R, -0.005f);
     RUN(40);
     CHECK(face.weights[VRD_ANGRY] > 0.85f && face.weights[VRD_RELAXED] < 0.1f && face.weights[VRD_SURPRISED] < 0.05f);
-    {
-        float up_l[3] = {rest[6][0], rest[6][1] + 0.005f, rest[6][2]}, up_r[3] = {rest[7][0], rest[7][1] + 0.005f, rest[7][2]};
-        bone_at(pose.bones[6], up_l, 0);
-        bone_at(pose.bones[7], up_r, 0);
-    }
+    moved(&pose, VRD_P_BROW_L, 0.005f);
+    moved(&pose, VRD_P_BROW_R, 0.005f);
     RUN(40);
     CHECK(face.weights[VRD_SURPRISED] > 0.6f && face.weights[VRD_ANGRY] < 0.1f);
-    bone_at(pose.bones[6], rest[6], 0);
-    bone_at(pose.bones[7], rest[7], 0);
-    {
-        float down_l[3] = {rest[2][0], rest[2][1] - 0.005f, rest[2][2]}, down_r[3] = {rest[3][0], rest[3][1] - 0.005f, rest[3][2]};
-        bone_at(pose.bones[2], down_l, 0);
-        bone_at(pose.bones[3], down_r, 0);
-    }
+    moved(&pose, VRD_P_BROW_L, 0);
+    moved(&pose, VRD_P_BROW_R, 0);
+    moved(&pose, VRD_P_KUTI_L, -0.005f);
+    moved(&pose, VRD_P_KUTI_R, -0.005f);
     RUN(40);
     CHECK(face.weights[VRD_SAD] > 0.6f && face.weights[VRD_SURPRISED] < 0.05f);
-    bone_at(pose.bones[2], rest[2], 0);
-    bone_at(pose.bones[3], rest[3], 0);
+    moved(&pose, VRD_P_KUTI_L, 0);
+    moved(&pose, VRD_P_KUTI_R, 0);
+    RUN(40);
 
-    /* Eyes turned up 20 degrees (forward +Z rotates toward +Y about -X... rotation about X by -0.35). */
-    bone_at(pose.bones[8], rest[8], -0.35f);
-    bone_at(pose.bones[9], rest[9], -0.35f);
-    RUN(30);
-    CHECK(face.weights[VRD_LOOK_UP] > 0.85f || face.weights[VRD_LOOK_DOWN] > 0.85f);
-    CHECK(face.weights[VRD_LOOK_LEFT] < 0.05f && face.weights[VRD_LOOK_RIGHT] < 0.05f);
-
-    /* Missing bones (game gives none): no NaNs and the face relaxes. */
-    for (i = 0; i < count; i++)
-        pose.have[i] = 0;
-    RUN(60);
-    for (k = 0; k < VRD_SHAPES; k++)
-        CHECK(face.weights[k] == face.weights[k] && face.weights[k] < 0.05f);
-
-    /* The head turned and moved: the same reading (bones are compared in the head's frame). */
-    {
-        vrd_face moved;
-        float c = cosf(1.0f), s = sinf(1.0f);
-        float head[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 2, 1.4f, -3, 1};
-        memset(&moved, 0, sizeof(moved));
-        memcpy(pose.head, head, sizeof(head));
-        for (i = 0; i < count; i++)
-        {
-            float local[16], world[16];
-            int r, col, j;
-            pose.have[i] = 1;
-            bone_at(local, rest[i], (i == 0 || i == 1) ? 0.7f : 0);
-            for (r = 0; r < 4; r++)
-                for (col = 0; col < 4; col++)
-                {
-                    world[r * 4 + col] = 0;
-                    for (j = 0; j < 4; j++)
-                        world[r * 4 + col] += local[r * 4 + j] * head[j * 4 + col];
-                }
-            /* column-vector layout for half the bones: both are read */
-            if (i % 2)
-            {
-                for (r = 0; r < 4; r++)
-                    for (col = 0; col < 4; col++)
-                        pose.bones[i][col * 4 + r] = world[r * 4 + col];
-            }
-            else
-                memcpy(pose.bones[i], world, sizeof(world));
-        }
-        for (frame = 0; frame < 30; frame++)
-            vrd_face_update(&moved, &avatar, &pose, 1.0f / 60);
-        CHECK(moved.weights[VRD_BLINK] > 0.9f && moved.weights[VRD_ANGRY] < 0.05f && moved.weights[VRD_LOOK_UP] < 0.05f);
-    }
-
-    /* Applying a non-mouth shape moves the vertices by its delta. */
+    /* The eyes turn 15 degrees about Y: the left eye's vertex turns about the eye centre by as much. */
+    bone_rot(pose.bones[VRD_P_EYE_L], g_rest[VRD_P_EYE_L], 0.26f, 1);
+    bone_rot(pose.bones[VRD_P_EYE_R], g_rest[VRD_P_EYE_R], 0.26f, 1);
+    RUN(20);
+    CHECK(face.weights[VRD_LOOK_LEFT] > 0.5f || face.weights[VRD_LOOK_RIGHT] > 0.5f);
     {
         vrd_match match = {&avatar, &avatar.meshes[0], 0, 12};
         size_t begin, end;
-        float buffer[12], out[12], w[VRD_SHAPES] = {0};
+        float buffer[12], out[12], d[3];
         memcpy(buffer, avatar.meshes[0].positions, sizeof(buffer));
         vrd_range(&match, &begin, &end);
-        w[VRD_HAPPY] = 0.5f;
-        vrd_apply(&match, (unsigned char *)buffer + begin, (unsigned char *)out + begin, w);
-        CHECK(fabsf(out[3] - (1 + 0.5f * 0.009f)) < 1e-6f && fabsf(out[9] - (3 + 0.5f * 0.009f)) < 1e-6f);
+        vrd_apply(&match, (unsigned char *)buffer + begin, (unsigned char *)out + begin, face.weights);
+        /* vertex 3 at (3,1,2), centre (3,1,1): one unit in front, turned 15 degrees */
+        d[0] = out[9] - 3 - face.weights[VRD_LOOK_LEFT] * 0.014f - face.weights[VRD_LOOK_RIGHT] * 0.015f - face.weights[VRD_LOOK_UP] * 0.016f - face.weights[VRD_LOOK_DOWN] * 0.017f;
+        d[1] = out[10] - 1;
+        d[2] = out[11] - 1;
+        CHECK(fabsf(fabsf(d[0]) - sinf(0.26f)) < 0.03f && fabsf(d[2] - cosf(0.26f)) < 0.03f && fabsf(d[1]) < 0.01f);
+        /* vertex 1 is not an eye vertex: only its shape deltas */
+        CHECK(fabsf(out[4] - 1) < 1e-6f && fabsf(out[5] - 2) < 1e-6f);
+    }
+    /* After a long look, the neutral direction follows (the eyes' neutral is learned) */
+    RUN(60 * 60);
+    CHECK(fabsf(face.weights[VRD_STATE_EYE(0)]) < 0.02f && face.weights[VRD_LOOK_LEFT] < 0.05f && face.weights[VRD_LOOK_RIGHT] < 0.05f);
+    bone_at(pose.bones[VRD_P_EYE_L], g_rest[VRD_P_EYE_L], 0);
+    bone_at(pose.bones[VRD_P_EYE_R], g_rest[VRD_P_EYE_R], 0);
+    RUN(60 * 60);
+
+    /* Missing bones (game gives none): no NaNs and the face relaxes. */
+    for (k = 0; k < VRD_POSE_BONES; k++)
+        pose.have[k] = 0;
+    RUN(60);
+    for (k = 0; k < VRD_STATE; k++)
+        CHECK(face.weights[k] == face.weights[k] && fabsf(face.weights[k]) < 0.05f);
+
+    /* The head turned and moved, bones in either layout: the same reading (blink, nothing else). */
+    {
+        vrd_face other;
+        float c = cosf(1.0f), sn = sinf(1.0f);
+        float head[16] = {c, 0, -sn, 0, 0, 1, 0, 0, sn, 0, c, 0, 2, 1.4f, -3, 1};
+        int i, step;
+        memset(&other, 0, sizeof(other));
+        for (step = 0; step < 2; step++)
+        {
+            neutral(&pose);
+            memcpy(pose.head, head, sizeof(head));
+            for (i = 0; i < VRD_POSE_BONES; i++)
+            {
+                float local[16], world[16];
+                int r, col, j;
+                bone_at(local, g_rest[i], (step == 1 && (i == VRD_P_LID_LA || i == VRD_P_LID_RA)) ? 0.7f : 0);
+                for (r = 0; r < 4; r++)
+                    for (col = 0; col < 4; col++)
+                    {
+                        world[r * 4 + col] = 0;
+                        for (j = 0; j < 4; j++)
+                            world[r * 4 + col] += local[r * 4 + j] * head[j * 4 + col];
+                    }
+                if (i % 2)
+                {
+                    for (r = 0; r < 4; r++)
+                        for (col = 0; col < 4; col++)
+                            pose.bones[i][col * 4 + r] = world[r * 4 + col];
+                }
+                else
+                    memcpy(pose.bones[i], world, sizeof(world));
+            }
+            for (frame = 0; frame < (step ? 30 : 240); frame++)
+                vrd_face_update(&other, &avatar, &pose, 1.0f / 60);
+        }
+        CHECK(other.weights[VRD_BLINK] > 0.9f && other.weights[VRD_ANGRY] < 0.05f && other.weights[VRD_HAPPY] < 0.05f);
+        CHECK(fabsf(other.weights[VRD_STATE_EYE(0)]) < 0.02f);
     }
 
     /* An avatar without one-eye shapes uses the shared blink for a wink; none of the others. */
     {
         vrd_avatar plain;
         vrd_face f2;
-        writer f = make_face_file(bones, rest, count, 0x1Fu | (1u << VRD_BLINK));
+        writer f = make_face_file(0x1Fu | (1u << VRD_BLINK));
         CHECK(vrd_load(f.data, f.size, &plain) == 0);
         memset(&f2, 0, sizeof(f2));
-        memcpy(pose.head, identity, sizeof(identity));
-        for (i = 0; i < count; i++)
-        {
-            pose.have[i] = 1;
-            bone_at(pose.bones[i], rest[i], i == 0 ? 0.7f : 0);
-        }
+        neutral(&pose);
+        for (frame = 0; frame < 240; frame++)
+            vrd_face_update(&f2, &plain, &pose, 1.0f / 60);
+        bone_at(pose.bones[VRD_P_LID_LA], g_rest[VRD_P_LID_LA], 0.7f);
         for (frame = 0; frame < 30; frame++)
             vrd_face_update(&f2, &plain, &pose, 1.0f / 60);
         CHECK(f2.weights[VRD_BLINK] > 0.4f && f2.weights[VRD_BLINK] < 0.6f);
         CHECK(f2.weights[VRD_BLINK_L] == 0 && f2.weights[VRD_HAPPY] == 0);
         vrd_free(&plain);
         free(f.data);
+    }
+
+    /* A face that starts away from the face object's rest (brows 8 mm low) is not read as angry. */
+    {
+        vrd_face f3;
+        memset(&f3, 0, sizeof(f3));
+        neutral(&pose);
+        moved(&pose, VRD_P_BROW_L, -0.008f);
+        moved(&pose, VRD_P_BROW_R, -0.008f);
+        for (frame = 0; frame < 300; frame++)
+            vrd_face_update(&f3, &avatar, &pose, 1.0f / 60);
+        CHECK(f3.weights[VRD_ANGRY] < 0.05f);
     }
 
     vrd_free(&avatar);

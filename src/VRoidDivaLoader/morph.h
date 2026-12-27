@@ -22,6 +22,13 @@ enum
 
 #define VRD_FACE_BONES_MAX 32
 
+/*
+ * Per performer face state handed to vrd_apply: the shape weights, then for each eye (left,
+ * right) its rotation in object space minus the identity (9 floats each; zeros = not turned).
+ */
+#define VRD_STATE (VRD_SHAPES + 18)
+#define VRD_STATE_EYE(side) (VRD_SHAPES + 9 * (side))
+
 /* Game bone indices (mot_bone_index, Mega Mix+) the face reading uses. */
 #define VRD_BONE_HEAD 0x0D /* j_kao_wj */
 #define VRD_BONE_EYE_L 0x15
@@ -50,6 +57,11 @@ typedef struct vrd_mesh
     float *deltas[VRD_SHAPES]; /* morph_count * 3 each; NULL when the avatar lacks the shape */
     uint32_t min_vertex, max_vertex;
     float anchor[3];      /* centre of the morphed vertices (bind space) */
+    /* version 5+: morphed vertices that turn with an eye */
+    uint32_t eye_count;
+    uint32_t *eye_slots;  /* index into vertices[] */
+    uint32_t *eye_sides;  /* 0 left, 1 right */
+    float *eye_weights;
 } vrd_mesh;
 
 typedef struct vrd_mouth
@@ -82,43 +94,74 @@ typedef struct vrd_avatar
     vrd_face_bone face_bones[VRD_FACE_BONES_MAX];
     float up[3], forward[3], left[3];
 
+    /* version 5+: the game head bone's rotation at rest in object space (rows) and the eye centres */
+    float head_rot[9];
+    float eye_center[2][3];
+    int has_eyes;
+
     /* version 3+ */
     uint32_t body_object_id;
     uint32_t table_count;
 } vrd_avatar;
 
-/* Per performer: what the game's face does, as the avatar's shape weights. */
-typedef struct vrd_face
-{
-    vrd_mouth mouth;
-    int initialized;
-    float target[VRD_SHAPES];
-    float weights[VRD_SHAPES];
-    /* largest movement seen per signal (adaptive normalisation; starts at a floor) */
-    float range[16];
-    /* the last raw signals, for the log */
-    float signal[16];
-} vrd_face;
-
-/* Signal slots in vrd_face.range / signal. */
+/* Game face bones the runtime reads every frame (index into vrd_pose). */
 enum
 {
-    VRD_SIG_LID_ANGLE_L, VRD_SIG_LID_ANGLE_R, VRD_SIG_LID_MOVE_L, VRD_SIG_LID_MOVE_R,
+    VRD_P_EYE_L, VRD_P_EYE_R,
+    VRD_P_LID_LA, VRD_P_LID_LB, VRD_P_LID_RA, VRD_P_LID_RB,
+    VRD_P_RIM_LD, VRD_P_RIM_LU, VRD_P_RIM_RD, VRD_P_RIM_RU,
+    VRD_P_LASH_L, VRD_P_LASH_R,
+    VRD_P_BROW_L, VRD_P_BROW_R,
+    VRD_P_KUTI_L, VRD_P_KUTI_R, VRD_P_KUTI_U, VRD_P_KUTI_D,
+    VRD_POSE_BONES
+};
+
+/* mot_bone_index of each pose slot. */
+extern const uint32_t vrd_pose_bone_index[VRD_POSE_BONES];
+
+/* Signal slots in vrd_face.range / signal / base. */
+enum
+{
+    VRD_SIG_LID_ANGLE_L, VRD_SIG_LID_ANGLE_R, VRD_SIG_LASH_L, VRD_SIG_LASH_R,
     VRD_SIG_RIM_L, VRD_SIG_RIM_R, VRD_SIG_SMILE, VRD_SIG_FROWN, VRD_SIG_BROW_UP, VRD_SIG_BROW_DOWN,
     VRD_SIG_YAW, VRD_SIG_PITCH, VRD_SIG_GAP, VRD_SIG_WIDTH, VRD_SIG_COUNT
 };
 
+/* Raw measurements whose neutral value is learned while the performer is on stage. */
+enum
+{
+    VRD_B_LASH_L, VRD_B_LASH_R, VRD_B_RIM_L, VRD_B_RIM_R, VRD_B_CORNERS, VRD_B_BROWS, VRD_B_COUNT
+};
+
+/* Per performer: what the game's face does, as the avatar's shape weights and eye turns. */
+typedef struct vrd_face
+{
+    vrd_mouth mouth;
+    int initialized;
+    float time;                 /* seconds on stage */
+    float up[3];                /* world up in the head's frame this frame */
+    float target[VRD_STATE];
+    float weights[VRD_STATE];   /* the state vrd_apply takes */
+    float range[VRD_SIG_COUNT]; /* largest movement seen per signal (starts at a floor) */
+    float signal[VRD_SIG_COUNT];/* the last signals, for the log */
+    float base[VRD_B_COUNT];    /* learned neutral values */
+    int has_base[VRD_B_COUNT];
+    float lid_base[4][9];       /* learned neutral eyelid rotations (head frame) */
+    int has_lid_base[4];
+    float eye_base[2][9];       /* learned neutral eye rotations (head frame) */
+    int has_eye_base[2];
+} vrd_face;
+
 /*
- * One performer's face this frame: the head bone and the avatar's face bones (same order as
- * avatar->face_bones) as 4x4 matrices in either row- or column-vector layout; have[i] is 0 when
- * the game did not give that bone.
+ * One performer's face this frame: the head bone and the bones of vrd_pose_bone_index as 4x4
+ * matrices in either row- or column-vector layout; have[i] is 0 when the game did not give one.
  */
 typedef struct vrd_pose
 {
     int have_head;
     float head[16];
-    int have[VRD_FACE_BONES_MAX];
-    float bones[VRD_FACE_BONES_MAX][16];
+    int have[VRD_POSE_BONES];
+    float bones[VRD_POSE_BONES][16];
 } vrd_pose;
 
 /* A vertex buffer recognised as one of our meshes. */
@@ -145,9 +188,9 @@ void vrd_range(const vrd_match *match, size_t *begin, size_t *end);
 
 /*
  * Writes the morphed vertices into out, which holds a copy of the original bytes
- * [begin, end) of the buffer (from vrd_range), using the given shape weights.
+ * [begin, end) of the buffer (from vrd_range), using a face state (shape weights, eye turns).
  */
-void vrd_apply(const vrd_match *match, const void *original, void *out, const float weights[VRD_SHAPES]);
+void vrd_apply(const vrd_match *match, const void *original, void *out, const float state[VRD_STATE]);
 
 /*
  * Turns the game's lip bones into target viseme weights (out[0..4]).
@@ -167,7 +210,7 @@ int vrd_face_bone_slot(const vrd_avatar *avatar, uint32_t index);
 /* Transforms a point by a 4x4 matrix in either layout. */
 void vrd_transform_point(const float m[16], const float p[3], float out[3]);
 
-/* Moves the current weights toward the targets (dt in seconds). */
-void vrd_smooth(float weights[VRD_SHAPES], const float target[VRD_SHAPES], float dt);
+/* Moves the current state toward the target (dt in seconds). */
+void vrd_smooth(float weights[VRD_STATE], const float target[VRD_STATE], float dt);
 
 #endif
