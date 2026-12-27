@@ -1322,13 +1322,268 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* ------------------------------------------------------------------ random textures */
+
+/*
+ * texswap\<set>.vdt (written by the converter): the avatar's textures that have other pictures,
+ * each with the FNV-1a hash of its data and the other pictures encoded exactly like it (same
+ * size, format and mips). When the game creates a texture whose data has that hash (it does each
+ * time it loads the avatar), a picture is picked at random: the texture's own or one of the
+ * others, whose data is then created in its place.
+ */
+typedef struct swap_texture
+{
+    uint64_t hash;
+    uint32_t format; /* 1: BC1, 3: BC3 */
+    uint32_t width, height, mips, count, bytes;
+    char key[256];
+    char **names;    /* count + 1: the texture's own picture is "the first" */
+    int file;        /* index into g_swap_files */
+    long long offset; /* of the first other picture */
+} swap_texture;
+
+typedef HRESULT(STDMETHODCALLTYPE *create_texture2d_fn)(ID3D11Device *, const D3D11_TEXTURE2D_DESC *,
+                                                        const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D **);
+static create_texture2d_fn g_create_texture2d;
+static swap_texture *g_swaps;
+static int g_swap_count;
+static wchar_t (*g_swap_files)[MAX_PATH * 2];
+static int g_swap_file_count;
+static uint64_t g_random_state;
+static int g_swap_misses;
+
+static int next_random(int below)
+{
+    g_random_state ^= g_random_state << 13;
+    g_random_state ^= g_random_state >> 7;
+    g_random_state ^= g_random_state << 17;
+    return (int)(g_random_state % (uint64_t)below);
+}
+
+static int read_name(FILE *file, char *out, size_t capacity)
+{
+    uint16_t length;
+    if (fread(&length, 2, 1, file) != 1 || length >= capacity || (length && fread(out, 1, length, file) != length))
+        return 0;
+    out[length] = 0;
+    return 1;
+}
+
+static void load_one_swap_file(const wchar_t *path, const wchar_t *shown)
+{
+    FILE *file = _wfopen(path, L"rb");
+    char magic[4];
+    uint32_t version, count, e;
+    int index;
+
+    if (!file)
+        return;
+    if (fread(magic, 1, 4, file) != 4 || memcmp(magic, "VDTX", 4) != 0 || fread(&version, 4, 1, file) != 1 || version != 1 ||
+        fread(&count, 4, 1, file) != 1 || count > 4096)
+    {
+        runtime_log("random textures: %ls is not a texture file this build reads", shown);
+        fclose(file);
+        return;
+    }
+    {
+        void *grown = realloc(g_swap_files, (g_swap_file_count + 1) * sizeof(*g_swap_files));
+        if (!grown)
+        {
+            fclose(file);
+            return;
+        }
+        g_swap_files = grown;
+        wcsncpy(g_swap_files[g_swap_file_count], path, MAX_PATH * 2 - 1);
+        g_swap_files[g_swap_file_count][MAX_PATH * 2 - 1] = 0;
+        index = g_swap_file_count++;
+    }
+    for (e = 0; e < count; e++)
+    {
+        swap_texture t;
+        uint32_t k;
+        void *grown;
+        memset(&t, 0, sizeof(t));
+        if (fread(&t.hash, 8, 1, file) != 1 || fread(&t.format, 4, 1, file) != 1 || fread(&t.width, 4, 1, file) != 1 ||
+            fread(&t.height, 4, 1, file) != 1 || fread(&t.mips, 4, 1, file) != 1 || fread(&t.count, 4, 1, file) != 1 ||
+            fread(&t.bytes, 4, 1, file) != 1 || !read_name(file, t.key, sizeof(t.key)) || t.count == 0 || t.count > 1000 ||
+            !(t.names = (char **)calloc(t.count + 1, sizeof(char *))))
+            break;
+        for (k = 1; k <= t.count; k++)
+        {
+            char name[256];
+            if (!read_name(file, name, sizeof(name)))
+                break;
+            t.names[k] = _strdup(name);
+        }
+        t.names[0] = _strdup("its own picture");
+        t.file = index;
+        t.offset = _ftelli64(file);
+        _fseeki64(file, (long long)t.bytes * t.count, SEEK_CUR);
+        if (!(grown = realloc(g_swaps, (g_swap_count + 1) * sizeof(swap_texture))))
+            break;
+        g_swaps = grown;
+        g_swaps[g_swap_count++] = t;
+        runtime_log("random textures: %ls: texture %s (%ux%u %s, %u mips) has %u other picture(s); recognised by %016llx",
+                    shown, t.key, t.width, t.height, t.format == 3 ? "DXT5" : "DXT1", t.mips, t.count,
+                    (unsigned long long)t.hash);
+    }
+    fclose(file);
+}
+
+static void load_swaps(void)
+{
+    wchar_t search[MAX_PATH * 2], path[MAX_PATH * 2];
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+    LARGE_INTEGER counter;
+
+    QueryPerformanceCounter(&counter);
+    g_random_state = (uint64_t)counter.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ 0x9E3779B97F4A7C15ull;
+    if (!g_random_state)
+        g_random_state = 1;
+
+    _snwprintf(search, MAX_PATH * 2, L"%s\\texswap\\*.vdt", g_mod_dir);
+    find = FindFirstFileW(search, &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do
+    {
+        _snwprintf(path, MAX_PATH * 2, L"%s\\texswap\\%s", g_mod_dir, data.cFileName);
+        load_one_swap_file(path, data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+}
+
+/* FNV-1a over every mip as the game hands it over (rows of 4x4 blocks, each mip's own pitch). */
+static uint64_t texture_hash(const D3D11_TEXTURE2D_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial, uint32_t block)
+{
+    uint64_t hash = 14695981039346656037ull;
+    uint32_t m;
+    for (m = 0; m < desc->MipLevels; m++)
+    {
+        uint32_t w = desc->Width >> m ? desc->Width >> m : 1, h = desc->Height >> m ? desc->Height >> m : 1;
+        uint32_t row = (w + 3) / 4 * block, rows = (h + 3) / 4, r, b;
+        const uint8_t *data = (const uint8_t *)initial[m].pSysMem;
+        if (!data)
+            return 0;
+        for (r = 0; r < rows; r++)
+        {
+            const uint8_t *line = data + (size_t)r * (initial[m].SysMemPitch ? initial[m].SysMemPitch : row);
+            for (b = 0; b < row; b++)
+            {
+                hash ^= line[b];
+                hash *= 1099511628211ull;
+            }
+        }
+    }
+    return hash;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_create_texture2d(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *desc,
+                                                       const D3D11_SUBRESOURCE_DATA *initial, ID3D11Texture2D **texture)
+{
+    uint32_t format, block;
+    uint64_t hash = 0;
+    int i, alike = -1;
+
+    if (!g_swap_count || !desc || desc->ArraySize != 1 || desc->MipLevels == 0 || desc->MipLevels > 16)
+        return g_create_texture2d(device, desc, initial, texture);
+    format = desc->Format == DXGI_FORMAT_BC1_UNORM || desc->Format == DXGI_FORMAT_BC1_UNORM_SRGB   ? 1
+             : desc->Format == DXGI_FORMAT_BC3_UNORM || desc->Format == DXGI_FORMAT_BC3_UNORM_SRGB ? 3
+                                                                                                   : 0;
+    if (!format)
+        return g_create_texture2d(device, desc, initial, texture);
+    block = format == 1 ? 8 : 16;
+
+    for (i = 0; i < g_swap_count; i++)
+    {
+        swap_texture *t = &g_swaps[i];
+        if (t->format != format || t->width != desc->Width || t->height != desc->Height || t->mips != desc->MipLevels)
+            continue;
+        alike = i;
+        if (!initial)
+            break;
+        if (!hash && !(hash = texture_hash(desc, initial, block)))
+            break;
+        if (hash != t->hash)
+            continue;
+
+        {
+            int pick = next_random((int)t->count + 1);
+            D3D11_SUBRESOURCE_DATA other[16];
+            uint8_t *data;
+            FILE *file;
+            HRESULT result;
+            uint32_t m;
+            size_t at = 0;
+
+            runtime_log("random textures: texture %s loads with %s (%d of %u)", t->key, t->names[pick] ? t->names[pick] : "?",
+                        pick + 1, t->count + 1);
+            if (pick == 0)
+                return g_create_texture2d(device, desc, initial, texture);
+            data = (uint8_t *)malloc(t->bytes);
+            file = data ? _wfopen(g_swap_files[t->file], L"rb") : NULL;
+            if (!file || _fseeki64(file, t->offset + (long long)t->bytes * (pick - 1), SEEK_SET) != 0 ||
+                fread(data, 1, t->bytes, file) != t->bytes)
+            {
+                runtime_log("random textures: the picture could not be read from the texture file; its own is shown");
+                if (file)
+                    fclose(file);
+                free(data);
+                return g_create_texture2d(device, desc, initial, texture);
+            }
+            fclose(file);
+            for (m = 0; m < desc->MipLevels; m++)
+            {
+                uint32_t w = desc->Width >> m ? desc->Width >> m : 1, h = desc->Height >> m ? desc->Height >> m : 1;
+                uint32_t row = (w + 3) / 4 * block;
+                other[m].pSysMem = data + at;
+                other[m].SysMemPitch = row;
+                other[m].SysMemSlicePitch = 0;
+                at += (size_t)row * ((h + 3) / 4);
+            }
+            result = at == t->bytes ? g_create_texture2d(device, desc, other, texture) : E_FAIL;
+            free(data);
+            if (SUCCEEDED(result))
+                return result;
+            runtime_log("random textures: the picture could not be created (0x%08lx); its own is shown", (unsigned long)result);
+            return g_create_texture2d(device, desc, initial, texture);
+        }
+    }
+
+    if (alike >= 0 && g_swap_misses < 12)
+    {
+        g_swap_misses++;
+        if (!initial)
+            runtime_log("random textures: a %ux%u texture like %s was created without data (it is filled later): not swapped",
+                        desc->Width, desc->Height, g_swaps[alike].key);
+        else
+            runtime_log("random textures: a %ux%u texture like %s was created, but its data (%016llx) is not that texture's",
+                        desc->Width, desc->Height, g_swaps[alike].key, (unsigned long long)hash);
+    }
+    return g_create_texture2d(device, desc, initial, texture);
+}
+
 __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *device, ID3D11DeviceContext *context)
 {
     void **vtable;
     DWORD protect;
     (void)swap_chain;
 
-    if (g_avatar_count == 0 || !device || !context || g_create_buffer)
+    if (!device || !context)
+        return;
+
+    /* ID3D11Device::CreateTexture2D is the sixth vtable entry: random textures. */
+    vtable = *(void ***)device;
+    if (g_swap_count && !g_create_texture2d && VirtualProtect(&vtable[5], sizeof(void *), PAGE_EXECUTE_READWRITE, &protect))
+    {
+        g_create_texture2d = (create_texture2d_fn)vtable[5];
+        vtable[5] = (void *)hook_create_texture2d;
+        VirtualProtect(&vtable[5], sizeof(void *), protect, &protect);
+        runtime_log("random textures ready for %d texture(s)", g_swap_count);
+    }
+
+    if (g_avatar_count == 0 || g_create_buffer)
         return;
 
     g_context = context;
@@ -1337,7 +1592,6 @@ __declspec(dllexport) void D3DInit(IDXGISwapChain *swap_chain, ID3D11Device *dev
     ID3D11Device_AddRef(device);
 
     /* ID3D11Device::CreateBuffer is the fourth vtable entry (after IUnknown). */
-    vtable = *(void ***)device;
     if (!VirtualProtect(&vtable[3], sizeof(void *), PAGE_EXECUTE_READWRITE, &protect))
         return;
     g_create_buffer = (create_buffer_fn)vtable[3];
@@ -1409,250 +1663,6 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
     }
 }
 
-/* ------------------------------------------------------------------ random textures */
-
-/*
- * An avatar whose texture folders hold several pictures is converted into several versions of
- * its object set file (rom/objset/<set>.farc, <set>.vrdv1.farc, ...), listed in
- * texture_versions.txt. Each time the game opens the file, one version is picked at random, so
- * every load of the avatar (a song, the module screen) can show other textures. The game reads
- * the file through the Windows file functions it imports; those imports are redirected here.
- */
-#define MAX_VERSIONED 128
-typedef struct versioned_file
-{
-    wchar_t name[64]; /* e.g. mikitm8001.farc */
-    int count;        /* versions, the file itself included */
-    int pick;         /* 0: the file itself */
-    ULONGLONG picked_at;
-} versioned_file;
-
-static versioned_file g_versioned[MAX_VERSIONED];
-static int g_versioned_count;
-static CRITICAL_SECTION g_versioned_lock;
-static uint64_t g_random_state;
-
-typedef HANDLE(WINAPI *create_file_w_fn)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-typedef HANDLE(WINAPI *create_file_a_fn)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-typedef BOOL(WINAPI *get_attributes_w_fn)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
-typedef BOOL(WINAPI *get_attributes_a_fn)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
-static create_file_w_fn g_create_file_w;
-static create_file_a_fn g_create_file_a;
-static get_attributes_w_fn g_get_attributes_w;
-static get_attributes_a_fn g_get_attributes_a;
-
-static int next_random(int below)
-{
-    g_random_state ^= g_random_state << 13;
-    g_random_state ^= g_random_state >> 7;
-    g_random_state ^= g_random_state << 17;
-    return (int)(g_random_state % (uint64_t)below);
-}
-
-static void load_versioned(void)
-{
-    wchar_t path[MAX_PATH * 2];
-    char line[256];
-    FILE *file;
-    LARGE_INTEGER counter;
-
-    _snwprintf(path, MAX_PATH * 2, L"%s\\texture_versions.txt", g_mod_dir);
-    if (!(file = _wfopen(path, L"r")))
-        return;
-    while (fgets(line, sizeof(line), file) && g_versioned_count < MAX_VERSIONED)
-    {
-        char name[64];
-        int count;
-        if (line[0] == '#' || sscanf(line, "%63s %d", name, &count) != 2 || count < 2)
-            continue;
-        MultiByteToWideChar(CP_UTF8, 0, name, -1, g_versioned[g_versioned_count].name, 64);
-        g_versioned[g_versioned_count].count = count;
-        runtime_log("random textures: %s has %d versions", name, count);
-        g_versioned_count++;
-    }
-    fclose(file);
-    QueryPerformanceCounter(&counter);
-    g_random_state = (uint64_t)counter.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32) ^ 0x9E3779B97F4A7C15ull;
-    if (!g_random_state)
-        g_random_state = 1;
-}
-
-/*
- * The path of the version to open in place of `path`, or 0 to open `path` itself. One pick
- * holds while the game keeps touching the file (size, open, read), and a new one is made when
- * it comes back to it after a pause: the next time the avatar is loaded.
- */
-static int versioned_path(const wchar_t *path, wchar_t *out, size_t capacity)
-{
-    const wchar_t *file = path, *p;
-    int i, pick = 0;
-    size_t directory;
-
-    if (!g_versioned_count || !path)
-        return 0;
-    for (p = path; *p; p++)
-    {
-        if (*p == L'\\' || *p == L'/')
-            file = p + 1;
-    }
-    for (i = 0; i < g_versioned_count; i++)
-    {
-        if (_wcsicmp(file, g_versioned[i].name) == 0)
-            break;
-    }
-    if (i == g_versioned_count)
-        return 0;
-
-    EnterCriticalSection(&g_versioned_lock);
-    {
-        versioned_file *v = &g_versioned[i];
-        ULONGLONG now = GetTickCount64();
-        if (!v->picked_at || now - v->picked_at > 4000)
-        {
-            v->pick = next_random(v->count);
-            runtime_log("random textures: %ls loads as version %d of %d", v->name, v->pick + 1, v->count);
-        }
-        v->picked_at = now;
-        pick = v->pick;
-    }
-    LeaveCriticalSection(&g_versioned_lock);
-    if (pick == 0)
-        return 0;
-
-    directory = (size_t)(file - path);
-    if (directory + wcslen(file) + 16 >= capacity)
-        return 0;
-    memcpy(out, path, directory * sizeof(wchar_t));
-    _snwprintf(out + directory, capacity - directory, L"%.*ls.vrdv%d.farc", (int)(wcslen(file) - 5), file, pick);
-    return 1;
-}
-
-static int versioned_path_a(LPCSTR path, wchar_t *wide, wchar_t *out, size_t capacity)
-{
-    if (!g_versioned_count || !path || !MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH * 2))
-        return 0;
-    return versioned_path(wide, out, capacity);
-}
-
-static HANDLE WINAPI hook_create_file_w(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
-                                        DWORD disposition, DWORD flags, HANDLE templ)
-{
-    wchar_t other[MAX_PATH * 2];
-    if (versioned_path(path, other, MAX_PATH * 2))
-    {
-        HANDLE h = g_create_file_w(other, access, share, security, disposition, flags, templ);
-        if (h != INVALID_HANDLE_VALUE)
-            return h;
-        runtime_log("random textures: %ls could not be opened (error %lu); the first version is used", other, GetLastError());
-    }
-    return g_create_file_w(path, access, share, security, disposition, flags, templ);
-}
-
-static HANDLE WINAPI hook_create_file_a(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES security,
-                                        DWORD disposition, DWORD flags, HANDLE templ)
-{
-    wchar_t wide[MAX_PATH * 2], other[MAX_PATH * 2];
-    if (versioned_path_a(path, wide, other, MAX_PATH * 2))
-    {
-        HANDLE h = (g_create_file_w ? g_create_file_w : CreateFileW)(other, access, share, security, disposition, flags, templ);
-        if (h != INVALID_HANDLE_VALUE)
-            return h;
-    }
-    return g_create_file_a(path, access, share, security, disposition, flags, templ);
-}
-
-static BOOL WINAPI hook_get_attributes_w(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
-{
-    wchar_t other[MAX_PATH * 2];
-    if (versioned_path(path, other, MAX_PATH * 2) && g_get_attributes_w(other, level, info))
-        return TRUE;
-    return g_get_attributes_w(path, level, info);
-}
-
-static BOOL WINAPI hook_get_attributes_a(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info)
-{
-    wchar_t wide[MAX_PATH * 2], other[MAX_PATH * 2];
-    if (versioned_path_a(path, wide, other, MAX_PATH * 2) && GetFileAttributesExW(other, level, info))
-        return TRUE;
-    return g_get_attributes_a(path, level, info);
-}
-
-/* Points one module's imports of the named functions at the hooks; returns how many were changed. */
-static int patch_imports(HMODULE module, const char *name, void *hook, void **original)
-{
-    uint8_t *base = (uint8_t *)module;
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-    IMAGE_NT_HEADERS *nt;
-    IMAGE_DATA_DIRECTORY *dir;
-    IMAGE_IMPORT_DESCRIPTOR *imp;
-    int changed = 0;
-
-    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return 0;
-    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir->VirtualAddress)
-        return 0;
-    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress); imp->Name; imp++)
-    {
-        IMAGE_THUNK_DATA *names, *slots;
-        if (!imp->OriginalFirstThunk || !imp->FirstThunk)
-            continue;
-        names = (IMAGE_THUNK_DATA *)(base + imp->OriginalFirstThunk);
-        slots = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
-        for (; names->u1.AddressOfData; names++, slots++)
-        {
-            IMAGE_IMPORT_BY_NAME *by_name;
-            DWORD old;
-            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
-                continue;
-            by_name = (IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData);
-            if (strcmp((const char *)by_name->Name, name) != 0 || (void *)slots->u1.Function == hook)
-                continue;
-            if (!VirtualProtect(&slots->u1.Function, sizeof(void *), PAGE_READWRITE, &old))
-                continue;
-            if (!*original)
-                *original = (void *)slots->u1.Function;
-            slots->u1.Function = (ULONG_PTR)hook;
-            VirtualProtect(&slots->u1.Function, sizeof(void *), old, &old);
-            changed++;
-        }
-    }
-    return changed;
-}
-
-static void install_texture_versions(void)
-{
-    static const wchar_t *modules[] = { NULL, L"ucrtbase.dll", L"msvcp140.dll", L"vcruntime140.dll" };
-    int m, changed = 0;
-
-    load_versioned();
-    if (!g_versioned_count)
-        return;
-    InitializeCriticalSection(&g_versioned_lock);
-    for (m = 0; m < (int)(sizeof(modules) / sizeof(modules[0])); m++)
-    {
-        HMODULE module = GetModuleHandleW(modules[m]);
-        if (!module || (m > 0 && module == GetModuleHandleW(NULL)))
-            continue;
-        changed += patch_imports(module, "CreateFileW", (void *)hook_create_file_w, (void **)&g_create_file_w);
-        changed += patch_imports(module, "CreateFileA", (void *)hook_create_file_a, (void **)&g_create_file_a);
-        changed += patch_imports(module, "GetFileAttributesExW", (void *)hook_get_attributes_w, (void **)&g_get_attributes_w);
-        changed += patch_imports(module, "GetFileAttributesExA", (void *)hook_get_attributes_a, (void **)&g_get_attributes_a);
-    }
-    /* The hooks call on through these; a function nobody imported still needs one. */
-    if (!g_create_file_w)
-        g_create_file_w = CreateFileW;
-    if (!g_create_file_a)
-        g_create_file_a = CreateFileA;
-    if (!g_get_attributes_w)
-        g_get_attributes_w = GetFileAttributesExW;
-    if (!g_get_attributes_a)
-        g_get_attributes_a = GetFileAttributesExA;
-    runtime_log(changed ? "random textures ready (%d file imports redirected)"
-                        : "random textures off: the game imports no file functions this DLL can redirect (%d)", changed);
-}
-
 __declspec(dllexport) void Init(void)
 {
     InitializeCriticalSection(&g_lock);
@@ -1663,7 +1673,7 @@ __declspec(dllexport) void Init(void)
 
     run_converter();
     load_morphs();
-    install_texture_versions();
+    load_swaps();
     runtime_log("Init done (build %s): %d avatar(s) with face data", VRD_BUILD_ID, g_avatar_count);
     AddVectoredExceptionHandler(0, crash_handler);
 }

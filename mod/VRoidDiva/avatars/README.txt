@@ -86,12 +86,12 @@ Texture folders (random textures)
 The first time a model is converted, a folder with the model's name is created next
 to it (MyAvatar\ next to MyAvatar.vrm), holding one folder per texture with the
 model's own texture inside. Put more pictures (PNG or JPG) into a texture's folder:
-versions of the avatar are built with the different pictures (every combination, or 6
-random ones when there are more), and each time the game loads the avatar (a song, the
-module screen) one is picked at random. Performers wearing the same module at the same
-moment share the version, because the game loads it once for them all. A .txt with the same name as a picture (Hair_00_pink.txt next
-to Hair_00_pink.png) gives that picture its own material settings, using the same
-lines as MyAvatar.materials.txt, e.g. "gloss = 0.4" or "opacity = 0.8".
+each time the game loads the avatar (every song, the module screen), one picture is
+picked at random from all the pictures of every folder that holds more than one.
+Performers wearing the same module in the same song share the pick. The texture's
+section in MyAvatar.materials.txt counts for all the pictures of its folder; only a
+folder with a single picture can give it its own settings with a .txt of the same name
+(Hair_00_pink.txt next to Hair_00_pink.png), using the same lines, e.g. "gloss = 0.4".
 
 In MyAvatar.materials.txt (and those .txt files), two settings control transparency:
     transparency = auto       auto, opaque, cutout or blend

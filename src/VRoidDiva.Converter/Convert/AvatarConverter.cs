@@ -46,6 +46,8 @@ public sealed class ConvertOptions
 
     /// <summary>Pictures picked from the avatar's texture folders, by image index (replacing the model's own).</summary>
     public Dictionary<int, TextureChoice> TextureChoices = new();
+    /// <summary>Other pictures per image, swapped in by VRoidDiva.dll when the game loads the avatar.</summary>
+    public Dictionary<int, List<TextureChoice>> TextureAlternatives = new();
 
     /// <summary>
     /// Most physics nodes one avatar may have. Avatars with up to 207 work in the game; one with
@@ -74,8 +76,18 @@ public sealed class PhysicsSettings
         $"range {BustRange:0.#} degrees, collision size {CollisionSize:0.##}, skirt flare {SkirtFlare:0.#} degrees");
 }
 
+/// <summary>A texture of the avatar and its other pictures, encoded the same way (same size, format, mips).</summary>
+public sealed class TextureSwap
+{
+    public string Key;
+    public Texture Base;
+    public List<Texture> Alternatives = new();
+    public List<string> Files = new();
+}
+
 public sealed class ConvertResult
 {
+    public List<TextureSwap> TextureSwaps = new();
     public ObjectSet ObjectSet;
     public DivaObject Body;
     public DivaObject Dummy;
@@ -1895,50 +1907,35 @@ public sealed class AvatarConverter
     /// the avatar): a change far below a micrometre.
     /// </summary>
     /// <summary>
-    /// Gives another version of the avatar (other pictures) the IDs of the first. False if the
-    /// two differ in more than their pictures and materials.
+    /// Makes every texture with alternatives tell apart from every other texture (of this or
+    /// another avatar, which may share the picture): VRoidDiva.dll finds the texture by its exact
+    /// data when the game loads it. The signature goes into the 1x1 mip's block, in the indices of
+    /// pixels that block only pads (a 1x1 picture uses one of its 16 pixels): nothing visible changes.
     /// </summary>
-    public static bool CopyIds(ConvertResult from, ConvertResult to)
+    public static void SignTextures(ConvertResult result, uint signature)
     {
-        var a = from.ObjectSet;
-        var b = to.ObjectSet;
-        if (a.Objects.Count != b.Objects.Count || a.TextureSet.Textures.Count != b.TextureSet.Textures.Count)
-            return false;
-        for (int i = 0; i < a.Objects.Count; i++)
+        for (int g = 0; g < result.TextureSwaps.Count; g++)
         {
-            if (a.Objects[i].Name != b.Objects[i].Name)
-                return false;
-            b.Objects[i].Id = a.Objects[i].Id;
+            var texture = result.TextureSwaps[g].Base;
+            var last = texture[texture.MipMapCount - 1];
+            if (last.Width > 1 || last.Height > 1)
+                continue; // never: the mip chains go down to 1x1
+            int color = texture.Format == TextureFormat.DXT5 ? 8 : 0; // the colour block
+            uint value = (signature & 0xFFFF) | ((uint)g << 16);
+            last.Data[color + 5] = (byte)value;
+            last.Data[color + 6] = (byte)(value >> 8);
+            last.Data[color + 7] = (byte)(value >> 16);
+            last.Data[color + 4] &= 0x03; // pixels 1-3: padding too
         }
-
-        var map = new Dictionary<uint, uint>();
-        for (int i = 0; i < a.TextureSet.Textures.Count; i++)
-        {
-            map[b.TextureSet.Textures[i].Id] = a.TextureSet.Textures[i].Id;
-            b.TextureSet.Textures[i].Id = a.TextureSet.Textures[i].Id;
-            b.TextureSet.Textures[i].Name = a.TextureSet.Textures[i].Name;
-        }
-        foreach (var texture in b.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures))
-        {
-            if (map.TryGetValue(texture.TextureId, out uint id))
-                texture.TextureId = id;
-        }
-        if (b.TextureIds != null && a.TextureIds != null)
-        {
-            b.TextureIds.Clear();
-            b.TextureIds.AddRange(a.TextureIds);
-        }
-        // The face data is shared by all versions: same vertex positions, same signature.
-        for (int m = 0; m < Math.Min(from.Morphs.Count, to.Morphs.Count); m++)
-        {
-            var pa = from.Morphs[m].Positions;
-            var pb = to.Morphs[m].Positions;
-            if (pa.Length != pb.Length)
-                return false;
-            Array.Copy(pa, pb, Math.Min(2, pa.Length));
-        }
-        return true;
     }
+
+    /// <summary>
+    /// Makes the avatar's face meshes tell apart from every other avatar's: VRoidDiva.dll finds a
+    /// face by its exact vertex positions, and two avatars made from the same VRoid base face
+    /// otherwise share them (one then got the other's blend shapes and the other none). The lowest
+    /// mantissa bits of the first two vertices take the signature (the object set ID, unique to
+    /// the avatar): a change far below a micrometre.
+    /// </summary>
 
     public static void SignFaces(ConvertResult result, uint signature)
     {
@@ -2094,10 +2091,42 @@ public sealed class AvatarConverter
                 }
                 var image = decoded.Tinted(tint.X, tint.Y, tint.Z, tint.W);
                 string textureName = $"{mOptions.ObjectSetName}_TEX{cache.Count:D2}";
-                bool alpha = alphaMode != AlphaMode.Opaque && image.HasTransparency();
+
+                // Other pictures: the size of the first, tinted the same.
+                var others = new List<(TextureChoice Choice, RgbaImage Image)>();
+                if (mOptions.TextureAlternatives.TryGetValue(source.BaseColorImage, out var alternatives))
+                {
+                    foreach (var other in alternatives)
+                    {
+                        try
+                        {
+                            var picture = RgbaImage.Decode(other.Data);
+                            if (picture.Width != decoded.Width || picture.Height != decoded.Height)
+                                picture = picture.Resized(decoded.Width, decoded.Height);
+                            others.Add((other, picture.Tinted(tint.X, tint.Y, tint.Z, tint.W)));
+                        }
+                        catch (Exception e)
+                        {
+                            mLog($"texture {other.Key}: {Path.GetFileName(other.File)} could not be read ({e.Message}); left out");
+                        }
+                    }
+                }
+
+                bool alpha = alphaMode != AlphaMode.Opaque && (image.HasTransparency() || others.Any(x => x.Image.HasTransparency()));
                 texture = TextureBuilder.Build(image, textureName, MurmurHash.Calculate(textureName), mOptions.MaxTextureSize, alpha);
                 textureSet.Textures.Add(texture);
                 cache[(source.BaseColorImage, cacheTint)] = texture;
+
+                if (others.Count > 0)
+                {
+                    var swap = new TextureSwap { Key = others[0].Choice.Key, Base = texture };
+                    foreach (var (other, picture) in others)
+                    {
+                        swap.Alternatives.Add(TextureBuilder.Build(picture, textureName, texture.Id, mOptions.MaxTextureSize, alpha));
+                        swap.Files.Add(Path.GetFileName(other.File));
+                    }
+                    mResult.TextureSwaps.Add(swap);
+                }
             }
 
             material.Diffuse = Vector4.One;

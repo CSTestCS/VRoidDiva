@@ -5,6 +5,7 @@ using MikuMikuLibrary.Databases;
 using MikuMikuLibrary.Hashes;
 using MikuMikuLibrary.IO;
 using MikuMikuLibrary.Objects;
+using MikuMikuLibrary.Textures;
 using VRoidDiva.Convert;
 using VRoidDiva.Game;
 
@@ -33,8 +34,6 @@ public sealed class AvatarManifest
     public int CostumeId { get; set; }
     public string ObjectSetName { get; set; }
     public uint ObjectSetId { get; set; }
-    /// <summary>Versions of the object set file (random textures): 1 = none besides the file itself.</summary>
-    public int Versions { get; set; } = 1;
     public List<NamedId> Objects { get; set; } = new();
     public List<NamedId> Textures { get; set; } = new();
     public List<string> Files { get; set; } = new(); // relative to the mod folder
@@ -80,7 +79,7 @@ public sealed class CoverItem
 
 public static class ModOutput
 {
-    public const int ManifestVersion = 26; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline; 20: skirt baseline from any module; 21: physics node limit; 22: stock slots keep alpha; 23: auto cutout, transparent sub-meshes; 24: opacity from the model; 25: breast collisions, draped ties, skirt follow; 26: signed faces, texture versions in the game
+    public const int ManifestVersion = 27; // 2: blend shape lip sync; 3: module IDs below 2000; 4: small object/texture IDs; 5: head item, stock-based materials; 6-7: costume items; 8: stock-copy diagnostic; 9: runtime retargeting; 10: retargeting off, diagnostic variants; 11: triangle strips; 12: material settings; 13: limb rest alignment, skirt physics, lip sync buffers; 14: module images, fewer collisions; 15: eye bones, draped skirts; 16: VRM colliders, face expressions; 17: eye vertices, face objects for every character; 18: bust physics, transparency, texture folders; 19: safe physics baseline; 20: skirt baseline from any module; 21: physics node limit; 22: stock slots keep alpha; 23: auto cutout, transparent sub-meshes; 24: opacity from the model; 25: breast collisions, draped ties, skirt follow; 26: signed faces, texture versions; 27: texture swaps in the game
 
     private static readonly JsonSerializerOptions sJson = new() { WriteIndented = true };
 
@@ -222,6 +221,13 @@ public static class ModOutput
             manifest.Files.Add(skpRelative);
         }
 
+        if (result.TextureSwaps.Count > 0)
+        {
+            string swapRelative = TextureSwapPath(manifest);
+            WriteTextureSwaps(Path.Combine(modDirectory, swapRelative), result.TextureSwaps);
+            manifest.Files.Add(swapRelative);
+        }
+
         // Always written: it carries the runtime retargeting as well as the blend shapes.
         {
             string morphRelative = MorphPath(manifest);
@@ -235,31 +241,64 @@ public static class ModOutput
         manifest.Textures = objectSet.TextureSet.Textures.Select(x => new NamedId { Name = x.Name, Id = x.Id }).ToList();
     }
 
-    /// <summary>
-    /// Another version of the avatar's object set file, with other textures: same file names
-    /// inside, so VRoidDiva.dll can hand it to the game in place of the file itself.
-    /// </summary>
-    public static string WriteVersion(string modDirectory, AvatarManifest manifest, ConvertResult result, int version)
+    public static string TextureSwapPath(AvatarManifest manifest) => $"texswap/{manifest.ObjectSetName.ToLowerInvariant()}.vdt";
+
+    /// <summary>FNV-1a over every mip of the texture, as VRoidDiva.dll hashes what the game uploads.</summary>
+    public static ulong TextureHash(Texture texture)
     {
-        string baseName = manifest.ObjectSetName.ToLowerInvariant();
-        var objectSet = result.ObjectSet;
-        objectSet.Format = BinaryFormat.FT;
-        objectSet.TextureSet.Format = BinaryFormat.FT;
-        var objStream = new MemoryStream();
-        objectSet.Save(objStream, null, null, null, true);
-        var texStream = new MemoryStream();
-        objectSet.TextureSet.Save(texStream, true);
-        string relative = VersionPath(manifest, version);
-        WriteFarc(Path.Combine(modDirectory, relative), ($"{baseName}_obj.bin", objStream), ($"{baseName}_tex.bin", texStream));
-        manifest.Files.Add(relative);
-        return relative;
+        ulong hash = 14695981039346656037ul;
+        for (int mip = 0; mip < texture.MipMapCount; mip++)
+        {
+            foreach (byte b in texture[mip].Data)
+            {
+                hash ^= b;
+                hash *= 1099511628211ul;
+            }
+        }
+        return hash;
     }
 
-    public static string VersionPath(AvatarManifest manifest, int version) =>
-        $"rom/objset/{manifest.ObjectSetName.ToLowerInvariant()}.vrdv{version}.farc";
+    /// <summary>
+    /// texswap/&lt;set&gt;.vdt: the avatar's textures that have other pictures, each recognised by the
+    /// hash of its data, with the other pictures encoded exactly like it.
+    /// </summary>
+    public static void WriteTextureSwaps(string path, IReadOnlyList<TextureSwap> swaps)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var writer = new BinaryWriter(File.Create(path));
+        writer.Write(Encoding.ASCII.GetBytes("VDTX"));
+        writer.Write(1u);
+        writer.Write((uint)swaps.Count);
+        foreach (var swap in swaps)
+        {
+            var t = swap.Base;
+            int bytes = Enumerable.Range(0, t.MipMapCount).Sum(m => t[m].Data.Length);
+            writer.Write(TextureHash(t));
+            writer.Write(t.Format == TextureFormat.DXT5 ? 3u : 1u); // BC3 or BC1
+            writer.Write((uint)t.Width);
+            writer.Write((uint)t.Height);
+            writer.Write((uint)t.MipMapCount);
+            writer.Write((uint)swap.Alternatives.Count);
+            writer.Write((uint)bytes);
+            WriteName(writer, swap.Key);
+            foreach (string file in swap.Files)
+                WriteName(writer, file);
+            foreach (var other in swap.Alternatives)
+            {
+                if (other.Width != t.Width || other.Height != t.Height || other.Format != t.Format || other.MipMapCount != t.MipMapCount)
+                    throw new InvalidOperationException($"a picture of texture {swap.Key} was not encoded like the texture");
+                for (int m = 0; m < other.MipMapCount; m++)
+                    writer.Write(other[m].Data);
+            }
+        }
 
-    /// <summary>The list VroidDiva.dll reads: object set files with versions, and how many.</summary>
-    public const string VersionListName = "texture_versions.txt";
+        static void WriteName(BinaryWriter writer, string name)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(name ?? "");
+            writer.Write((ushort)Math.Min(utf8.Length, 255));
+            writer.Write(utf8, 0, Math.Min(utf8.Length, 255));
+        }
+    }
 
     public static string MorphPath(AvatarManifest manifest) => $"morph/{manifest.ObjectSetName.ToLowerInvariant()}.vdm";
 
@@ -391,14 +430,6 @@ public static class ModOutput
     public static List<string> WriteShared(string modDirectory, IReadOnlyList<AvatarManifest> manifests)
     {
         var written = new List<string>();
-
-        // Random textures: the object set files that have versions (read by VRoidDiva.dll).
-        {
-            var lines = manifests.Where(x => x.Versions > 1)
-                .Select(x => $"{x.ObjectSetName.ToLowerInvariant()}.farc {x.Versions}").ToList();
-            File.WriteAllLines(Path.Combine(modDirectory, VersionListName),
-                new[] { "# object set file, number of versions (written by VRoidDiva; do not edit)" }.Concat(lines));
-        }
 
         if (manifests.Count == 0)
             return written;

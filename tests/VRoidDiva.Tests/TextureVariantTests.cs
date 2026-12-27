@@ -293,13 +293,13 @@ public class BodyCollisionTests
     }
 }
 
-public class TextureVersionTests
+public class TextureSwapTests
 {
     [Theory]
     [MemberData(nameof(Samples.All), MemberType = typeof(Samples))]
-    public void SeveralPicturesBecomeVersionsOfTheAvatarWithTheSameIds(string sample)
+    public void OtherPicturesAreEncodedLikeTheTextureForTheGameToSwapIn(string sample)
     {
-        string dir = Path.Combine(Path.GetTempPath(), "vroiddiva-ver-" + Guid.NewGuid().ToString("N"));
+        string dir = Path.Combine(Path.GetTempPath(), "vroiddiva-swap-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         string vrmPath = Path.Combine(dir, sample);
         File.Copy(Samples.PathOf(sample), vrmPath);
@@ -307,55 +307,112 @@ public class TextureVersionTests
         {
             var model = VrmModel.Load(vrmPath);
             var textures = TextureVariants.TexturesOf(model);
-            if (textures.Count < 2)
+            if (textures.Count == 0)
                 return;
             TextureVariants.Prepare(vrmPath, model);
             var materials = new MaterialSettings();
-            Assert.Empty(TextureVariants.Combinations(vrmPath, model, materials, new Random(1), null));
+            var (baked, alternatives) = TextureVariants.Plan(vrmPath, model, materials, null);
+            Assert.Empty(baked);
+            Assert.Empty(alternatives);
 
-            // Two folders with two pictures each: every combination, each once.
-            string root = TextureVariants.FolderFor(vrmPath);
-            foreach (var (_, key) in textures.Take(2))
-            {
-                string folder = Path.Combine(root, TextureVariants.FolderName(key));
-                string original = Directory.GetFiles(folder)[0];
-                File.Copy(original, Path.Combine(folder, "other" + Path.GetExtension(original)));
-            }
-            var combinations = TextureVariants.Combinations(vrmPath, model, materials, new Random(2), null);
-            Assert.Equal(4, combinations.Count);
-            Assert.Equal(4, combinations.Select(c => string.Join("|", c.Values.OrderBy(x => x.Image).Select(x => x.File))).Distinct().Count());
+            // Another picture, half the size and partly see-through, with a .txt that cannot apply.
+            var (image, key) = textures[0];
+            string folder = Path.Combine(TextureVariants.FolderFor(vrmPath), TextureVariants.FolderName(key));
+            var own = RgbaImage.Decode(model.Document.GetImage(image).Data);
+            var small = own.HalfSize();
+            for (int p = 3; p < small.Pixels.Length; p += 4)
+                small.Pixels[p] = 100;
+            File.WriteAllBytes(Path.Combine(folder, "zz_other.png"), Png(small));
+            File.WriteAllText(Path.Combine(folder, "zz_other.txt"), "gloss = 0.9\n");
 
-            // A third folder with three: 12 combinations, so MaxVersions different ones.
-            {
-                string folder = Path.Combine(root, TextureVariants.FolderName(textures[^1].Key));
-                string original = Directory.GetFiles(folder)[0];
-                File.Copy(original, Path.Combine(folder, "b" + Path.GetExtension(original)));
-                File.Copy(original, Path.Combine(folder, "c" + Path.GetExtension(original)));
-            }
-            if (textures.Count >= 3)
-            {
-                combinations = TextureVariants.Combinations(vrmPath, model, materials, new Random(3), null);
-                Assert.Equal(TextureVariants.MaxVersions, combinations.Count);
-            }
+            (baked, alternatives) = TextureVariants.Plan(vrmPath, model, materials, null);
+            Assert.Equal(model.Document.GetImage(image).Data, baked[image].Data); // the model's own is baked in
+            Assert.Null(baked[image].Look);
+            Assert.Single(alternatives[image]);
 
-            // Versions share every ID with the first, so the databases fit all of them.
             var game = SyntheticGame.Create();
-            ConvertResult Convert(Dictionary<int, TextureChoice> c) => new AvatarConverter(model, game,
-                new ConvertOptions { ObjectSetName = "MIKITM8001", MaxTextureSize = 64, TextureChoices = c }).Convert();
-            var first = Convert(combinations[0]);
-            VRoidDiva.Mod.IdAllocator.AssignObjectIds(first, new VRoidDiva.Mod.AvatarManifest(), null, 1);
-            var second = Convert(combinations[1]);
-            Assert.True(AvatarConverter.CopyIds(first, second));
-            Assert.Equal(first.ObjectSet.Objects.Select(x => x.Id), second.ObjectSet.Objects.Select(x => x.Id));
-            Assert.Equal(first.ObjectSet.TextureSet.Textures.Select(x => x.Id), second.ObjectSet.TextureSet.Textures.Select(x => x.Id));
-            static IEnumerable<uint> Refs(ConvertResult r) =>
-                r.ObjectSet.Objects.SelectMany(x => x.Materials).SelectMany(x => x.MaterialTextures).Select(x => x.TextureId);
-            Assert.Equal(Refs(first), Refs(second)); // the materials point at the same IDs
+            ConvertResult Convert() => new AvatarConverter(model, game, new ConvertOptions
+            {
+                ObjectSetName = "MIKITM8001", MaxTextureSize = 64, TextureChoices = baked, TextureAlternatives = alternatives
+            }).Convert();
+            var result = Convert();
+            Assert.NotEmpty(result.TextureSwaps);
+            foreach (var swap in result.TextureSwaps)
+            {
+                Assert.Contains(swap.Base, result.ObjectSet.TextureSet.Textures);
+                var other = Assert.Single(swap.Alternatives);
+                Assert.Equal((swap.Base.Width, swap.Base.Height, swap.Base.Format, swap.Base.MipMapCount),
+                    (other.Width, other.Height, other.Format, other.MipMapCount));
+                Assert.Equal(1, swap.Base[swap.Base.MipMapCount - 1].Width);
+            }
+
+            // Signed: the same pictures in another avatar are told apart, and nothing visible changes.
+            var again = Convert();
+            ulong before = VRoidDiva.Mod.ModOutput.TextureHash(result.TextureSwaps[0].Base);
+            byte[] mip0 = (byte[])result.TextureSwaps[0].Base[0].Data.Clone();
+            AvatarConverter.SignTextures(result, 3817);
+            AvatarConverter.SignTextures(again, 3818);
+            Assert.NotEqual(before, VRoidDiva.Mod.ModOutput.TextureHash(result.TextureSwaps[0].Base));
+            Assert.NotEqual(VRoidDiva.Mod.ModOutput.TextureHash(result.TextureSwaps[0].Base),
+                VRoidDiva.Mod.ModOutput.TextureHash(again.TextureSwaps[0].Base));
+            Assert.Equal(mip0, result.TextureSwaps[0].Base[0].Data);
+
+            // The file VRoidDiva.dll reads.
+            string file = Path.Combine(dir, "swap.vdt");
+            VRoidDiva.Mod.ModOutput.WriteTextureSwaps(file, result.TextureSwaps);
+            using var reader = new BinaryReader(File.OpenRead(file));
+            Assert.Equal("VDTX", new string(reader.ReadChars(4)));
+            Assert.Equal(1u, reader.ReadUInt32());
+            Assert.Equal((uint)result.TextureSwaps.Count, reader.ReadUInt32());
+            Assert.Equal(VRoidDiva.Mod.ModOutput.TextureHash(result.TextureSwaps[0].Base), reader.ReadUInt64());
         }
         finally
         {
             Directory.Delete(dir, true);
         }
+    }
+
+    /// <summary>A plain RGBA PNG (no filtering).</summary>
+    private static byte[] Png(RgbaImage image)
+    {
+        var raw = new MemoryStream();
+        for (int y = 0; y < image.Height; y++)
+        {
+            raw.WriteByte(0);
+            raw.Write(image.Pixels, y * image.Width * 4, image.Width * 4);
+        }
+        var packed = new MemoryStream();
+        using (var z = new System.IO.Compression.ZLibStream(packed, System.IO.Compression.CompressionLevel.Fastest, true))
+            raw.WriteTo(z);
+
+        var png = new MemoryStream();
+        png.Write(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+        void Chunk(string type, byte[] data)
+        {
+            var head = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(head, data.Length);
+            png.Write(head);
+            byte[] body = System.Text.Encoding.ASCII.GetBytes(type).Concat(data).ToArray();
+            png.Write(body);
+            uint crc = 0xFFFFFFFF;
+            foreach (byte b in body)
+            {
+                crc ^= b;
+                for (int k = 0; k < 8; k++)
+                    crc = (crc & 1) != 0 ? 0xEDB88320 ^ (crc >> 1) : crc >> 1;
+            }
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(head, ~crc);
+            png.Write(head);
+        }
+        var header = new byte[13];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header, image.Width);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(header.AsSpan(4), image.Height);
+        header[8] = 8; // bit depth
+        header[9] = 6; // RGBA
+        Chunk("IHDR", header);
+        Chunk("IDAT", packed.ToArray());
+        Chunk("IEND", Array.Empty<byte>());
+        return png.ToArray();
     }
 }
 

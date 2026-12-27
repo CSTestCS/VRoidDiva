@@ -149,6 +149,31 @@ public sealed class RgbaImage
         return result;
     }
 
+    /// <summary>A bilinear rescale to the given size (another picture made to fit a texture's size).</summary>
+    public RgbaImage Resized(int width, int height)
+    {
+        var result = new RgbaImage(width, height);
+        for (int y = 0; y < height; y++)
+        {
+            float sy = Math.Clamp((y + 0.5f) * Height / height - 0.5f, 0, Height - 1);
+            int y0 = (int)sy, y1 = Math.Min(y0 + 1, Height - 1);
+            float fy = sy - y0;
+            for (int x = 0; x < width; x++)
+            {
+                float sx = Math.Clamp((x + 0.5f) * Width / width - 0.5f, 0, Width - 1);
+                int x0 = (int)sx, x1 = Math.Min(x0 + 1, Width - 1);
+                float fx = sx - x0;
+                for (int c = 0; c < 4; c++)
+                {
+                    float top = Pixels[(y0 * Width + x0) * 4 + c] * (1 - fx) + Pixels[(y0 * Width + x1) * 4 + c] * fx;
+                    float bottom = Pixels[(y1 * Width + x0) * 4 + c] * (1 - fx) + Pixels[(y1 * Width + x1) * 4 + c] * fx;
+                    result.Pixels[(y * width + x) * 4 + c] = (byte)Math.Round(top * (1 - fy) + bottom * fy);
+                }
+            }
+        }
+        return result;
+    }
+
     /// <summary>Returns a copy with each channel multiplied by the given factor (0..1).</summary>
     public RgbaImage Tinted(float r, float g, float b, float a)
     {

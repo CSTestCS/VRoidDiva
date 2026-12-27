@@ -106,17 +106,18 @@ avatars\Sakura\Body_00_CLOTH\Body_00_CLOTH.png
 avatars\Sakura\Hair_00\Hair_00.png
 ```
 
-Put more pictures (PNG or JPG) into a texture's folder. VRoidDiva then builds versions of the
-avatar with the different pictures (every combination, or 6 different random ones when there
-are more), and each time the game loads the avatar (a song, the module screen) VRoidDiva.dll
-picks one of them at random. Performers wearing the same module at the same moment share the
-version, because the game loads the avatar once for all of them. A picture is laid on the model
-the same way as the texture it sits with, so draw it over that texture as a template. To give a
-picture its own material settings, put a `.txt` with the same name next to it
-(`Body_00_CLOTH_red.txt` next to `Body_00_CLOTH_red.png`). It takes the same lines as the
-material settings file, e.g. `gloss = 0.4` or `opacity = 0.8`, and anything it leaves out
-comes from the material settings file. Adding or changing a picture converts the avatar again
-once, at the next start; each picked version is noted in `VRoidDiva-runtime.log`.
+Put more pictures (PNG or JPG) into a texture's folder. Each time the game loads the avatar (every
+song, the module screen), VRoidDiva.dll picks one picture at random from every folder that holds
+more than one, from all of its pictures, and hands it to the game in place of the texture. A
+picture is laid on the model the same way as the texture it sits with, so draw it over that
+texture as a template (another size is scaled to fit). Performers wearing the same module in the
+same song share the pick, because the game loads the texture once for all of them.
+
+The texture's section in the material settings file counts for every picture of its folder. Only
+when a folder holds a single picture can a `.txt` with the same name (`Body_00_CLOTH_red.txt`
+next to `Body_00_CLOTH_red.png`) give it its own settings, with the same lines as the material
+settings file, e.g. `gloss = 0.4` or `opacity = 0.8`. Adding or changing a picture converts the
+avatar again once, at the next start; each pick is noted in `VRoidDiva-runtime.log`.
 
 ## What it does
 

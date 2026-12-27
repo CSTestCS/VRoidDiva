@@ -17,8 +17,8 @@ public sealed class TextureChoice
 /// <summary>
 /// avatars/&lt;model&gt;/&lt;texture&gt;/: one folder per texture of the model, created on the first
 /// conversion with the model's own texture in it. Pictures added to a folder are alternatives: each
-/// time the game starts, one of them is picked at random. A .txt with the same name as a picture
-/// holds material settings (the materials.txt keys) used whenever that picture is picked.
+/// time the game loads the avatar, VRoidDiva.dll shows one of them at random. A .txt with the same
+/// name as the only picture of a folder holds material settings (the materials.txt keys) for it.
 /// </summary>
 public static class TextureVariants
 {
@@ -100,55 +100,44 @@ public static class TextureVariants
         return (System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))), random);
     }
 
-    /// <summary>Most versions of one avatar built for random textures (each is a full object set file).</summary>
-    public const int MaxVersions = 6;
-
     /// <summary>
-    /// Texture combinations to build: every combination when there are at most MaxVersions,
-    /// otherwise MaxVersions different random ones. The first is the one the avatar shows when
-    /// VRoidDiva.dll cannot switch versions. Empty when no folder offers a choice.
+    /// What each texture folder asks for. A folder with one picture (or one with its own .txt)
+    /// replaces the model's texture: Baked. A folder with several pictures bakes one into the
+    /// avatar (the model's own texture when it is there) and lists the others as Alternatives:
+    /// VRoidDiva.dll swaps in a random one of them each time the game loads the avatar. Material
+    /// settings stay the same whichever picture shows, so a picture's own .txt counts only in a
+    /// folder with one picture.
     /// </summary>
-    public static List<Dictionary<int, TextureChoice>> Combinations(string vrmPath, VrmModel model, MaterialSettings materials,
-        Random random, Action<string> log)
+    public static (Dictionary<int, TextureChoice> Baked, Dictionary<int, List<TextureChoice>> Alternatives) Plan(
+        string vrmPath, VrmModel model, MaterialSettings materials, Action<string> log)
     {
-        var options = Candidates(vrmPath, model, materials);
-        var result = new List<Dictionary<int, TextureChoice>>();
-        if (options.Count == 0)
-            return result;
-
-        var images = options.Keys.OrderBy(x => x).ToList();
-        long total = images.Aggregate(1L, (n, i) => Math.Min(n * options[i].Count, 1_000_000));
-        if (total <= MaxVersions)
+        var baked = new Dictionary<int, TextureChoice>();
+        var alternatives = new Dictionary<int, List<TextureChoice>>();
+        foreach (var (image, list) in Candidates(vrmPath, model, materials))
         {
-            var indices = new int[images.Count];
-            for (long c = 0; c < total; c++)
+            if (list.Count == 1)
             {
-                result.Add(images.Select((img, k) => options[img][indices[k]]).ToDictionary(x => x.Image));
-                for (int k = 0; k < indices.Length && ++indices[k] == options[images[k]].Count; k++)
-                    indices[k] = 0;
+                baked[image] = list[0];
+                log?.Invoke($"texture {list[0].Key}: {Path.GetFileName(list[0].File)}" +
+                            (list[0].Look != null ? $", settings from {Path.GetFileNameWithoutExtension(list[0].File)}.txt" : ""));
+                continue;
             }
-            // A random first version, so that it changes when the switching is unavailable.
-            int first = random.Next(result.Count);
-            (result[0], result[first]) = (result[first], result[0]);
-        }
-        else
-        {
-            var seen = new HashSet<string>();
-            for (int attempt = 0; attempt < 200 && result.Count < MaxVersions; attempt++)
-            {
-                var pick = images.Select(img => options[img][random.Next(options[img].Count)]).ToList();
-                if (seen.Add(string.Join("|", pick.Select(x => x.File))))
-                    result.Add(pick.ToDictionary(x => x.Image));
-            }
-        }
 
-        foreach (var (img, list) in options.Where(x => x.Value.Count > 1).Select(x => (x.Key, x.Value)))
-            log?.Invoke($"texture {list[0].Key}: {list.Count} pictures ({string.Join(", ", list.Select(x => Path.GetFileName(x.File)))})");
-        if (result.Count > 1)
-            log?.Invoke($"random textures: {result.Count} versions of the avatar " +
-                        $"({(total <= MaxVersions ? "every combination" : $"{result.Count} of {total} combinations, picked at random")}); " +
-                        "one is picked each time the game loads the avatar");
-        return result;
+            byte[] own = model.Document.GetImage(image).Data;
+            int first = Math.Max(0, list.FindIndex(x => x.Data.AsSpan().SequenceEqual(own)));
+            var start = list[first];
+            var others = list.Where((_, k) => k != first).ToList();
+            if (list.Any(x => x.Look != null))
+                log?.Invoke($"texture {start.Key}: the .txt files next to its pictures are not used (with several pictures, " +
+                            "the texture's section in the material settings file counts for all of them)");
+            foreach (var c in list)
+                c.Look = null;
+            baked[image] = start;
+            alternatives[image] = others;
+            log?.Invoke($"texture {start.Key}: {list.Count} pictures, one picked at random each time the game loads the avatar " +
+                        $"({string.Join(", ", list.Select(x => Path.GetFileName(x.File)))})");
+        }
+        return (baked, alternatives);
     }
 
     /// <summary>Every picture of every folder that changes something, with its settings.</summary>
