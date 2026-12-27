@@ -44,13 +44,21 @@
 static HMODULE g_module;
 static wchar_t g_mod_dir[MAX_PATH];
 
+static volatile LONG g_closing;
+static void safe_log(const char *format, ...);
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_module = instance;
         DisableThreadLibraryCalls(instance);
+    }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        /* From here on nothing may wait for a lock: the game's other threads are gone. */
+        InterlockedExchange(&g_closing, 1);
+        safe_log(reserved ? "game closing (process exit)" : "VRoidDiva.dll unloaded");
     }
     return TRUE;
 }
@@ -212,6 +220,40 @@ static void runtime_log(const char *format, ...)
     va_end(args);
     fputc('\n', file);
     fclose(file);
+}
+
+/*
+ * A log writer that takes no lock (no C runtime file, no heap): for the crash handler and for
+ * the game closing. The file is opened once at Init and written with WriteFile.
+ */
+static HANDLE g_safe_log = INVALID_HANDLE_VALUE;
+
+static void open_safe_log(void)
+{
+    wchar_t path[MAX_PATH * 2];
+    if (!g_mod_dir[0])
+        return;
+    _snwprintf(path, MAX_PATH * 2, L"%s\\VRoidDiva-runtime.log", g_mod_dir);
+    path[MAX_PATH * 2 - 1] = 0;
+    g_safe_log = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static void safe_log(const char *format, ...)
+{
+    char line[2100];
+    int length;
+    DWORD written;
+    va_list args;
+    if (g_safe_log == INVALID_HANDLE_VALUE)
+        return;
+    va_start(args, format);
+    length = _vsnprintf(line, sizeof(line) - 2, format, args);
+    va_end(args);
+    if (length < 0 || length > (int)sizeof(line) - 2)
+        length = (int)sizeof(line) - 2;
+    line[length++] = '\n';
+    WriteFile(g_safe_log, line, (DWORD)length, &written, NULL);
 }
 
 /* ------------------------------------------------------------------ blend shape files */
@@ -440,7 +482,7 @@ static HRESULT STDMETHODCALLTYPE hook_create_buffer(ID3D11Device *device, const 
     HRESULT result;
     int count, dynamic, i;
 
-    if (g_avatar_count == 0 || !desc || !initial || !initial->pSysMem || !buffer ||
+    if (g_closing || g_avatar_count == 0 || !desc || !initial || !initial->pSysMem || !buffer ||
         !(desc->BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc->Usage == D3D11_USAGE_STAGING)
         return g_create_buffer(device, desc, initial, buffer);
 
@@ -1176,7 +1218,9 @@ static void __fastcall hook_draw_sub_mesh(void *context, uint8_t *args, void *ma
         {
             ID3D11Buffer *buffer = *(ID3D11Buffer **)(dx + DX_BUFFER_D3D);
             int b;
-            EnterCriticalSection(&g_lock);
+            /* Never wait in a draw: if the face update holds the lock, this draw keeps the shared face. */
+            if (g_closing || !TryEnterCriticalSection(&g_lock))
+                goto draw;
             for (b = 0; b < g_buffer_count; b++)
             {
                 tracked_buffer *t = &g_buffers[b];
@@ -1211,6 +1255,7 @@ static void __fastcall hook_draw_sub_mesh(void *context, uint8_t *args, void *ma
         }
     }
 
+draw:
     g_draw_sub_mesh(context, args, mat, func, a5, cam);
     if (field)
         *field = saved;
@@ -1274,6 +1319,9 @@ static int is_code_address(uintptr_t address)
  * Logs serious exceptions (with where they happened and the likely callers) to
  * VRoidDiva-runtime.log, so a crash can be traced to the game, a database or this DLL.
  */
+typedef BOOLEAN(NTAPI *dll_shutdown_fn)(void);
+static dll_shutdown_fn g_dll_shutdown; /* ntdll RtlDllShutdownInProgress: the process is exiting */
+
 static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
 {
     static volatile LONG reported;
@@ -1282,22 +1330,30 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
     size_t used;
     int i, found;
 
+    /*
+     * This runs for every exception, also the ones the game raises and handles itself, and
+     * also while the game closes. It must never wait for a lock: a lock held by a thread that
+     * Windows has already ended at exit is never released, and waiting for it froze the game
+     * (full screen, unclosable). So: nothing while closing, no C++ exceptions (the game throws
+     * and catches those itself), and only lock-free writes.
+     */
+    if (g_closing || (g_dll_shutdown && g_dll_shutdown()))
+        return EXCEPTION_CONTINUE_SEARCH;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_PRIV_INSTRUCTION &&
         code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_ARRAY_BOUNDS_EXCEEDED &&
-        code != 0xC0000409 /* stack buffer overrun / fail fast */ && code != 0xC0000374 /* heap corruption */ &&
-        code != 0xE06D7363 /* C++ exception */)
+        code != 0xC0000409 /* stack buffer overrun / fail fast */ && code != 0xC0000374 /* heap corruption */)
         return EXCEPTION_CONTINUE_SEARCH;
     if (InterlockedIncrement(&reported) > 4)
         return EXCEPTION_CONTINUE_SEARCH;
 
     describe_address((uintptr_t)exception->ExceptionRecord->ExceptionAddress, where, sizeof(where));
     if (code == EXCEPTION_ACCESS_VIOLATION && exception->ExceptionRecord->NumberParameters >= 2)
-        runtime_log("EXCEPTION 0x%08lx at %s (%s address 0x%llx)", code, where,
+        safe_log("EXCEPTION 0x%08lx at %s (%s address 0x%llx)", code, where,
                     exception->ExceptionRecord->ExceptionInformation[0] == 0 ? "reading" :
                     exception->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : "executing",
                     (unsigned long long)exception->ExceptionRecord->ExceptionInformation[1]);
     else
-        runtime_log("EXCEPTION 0x%08lx at %s", code, where);
+        safe_log("EXCEPTION 0x%08lx at %s", code, where);
 
     if (code != EXCEPTION_STACK_OVERFLOW)
     {
@@ -1317,7 +1373,7 @@ static LONG CALLBACK crash_handler(EXCEPTION_POINTERS *exception)
             found++;
         }
         line[sizeof(line) - 1] = 0;
-        runtime_log("%s", line);
+        safe_log("%s", line);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -1486,7 +1542,7 @@ static HRESULT STDMETHODCALLTYPE hook_create_texture2d(ID3D11Device *device, con
     uint64_t hash = 0;
     int i, alike = -1;
 
-    if (!g_swap_count || !desc || desc->ArraySize != 1 || desc->MipLevels == 0 || desc->MipLevels > 16)
+    if (g_closing || !g_swap_count || !desc || desc->ArraySize != 1 || desc->MipLevels == 0 || desc->MipLevels > 16)
         return g_create_texture2d(device, desc, initial, texture);
     format = desc->Format == DXGI_FORMAT_BC1_UNORM || desc->Format == DXGI_FORMAT_BC1_UNORM_SRGB   ? 1
              : desc->Format == DXGI_FORMAT_BC3_UNORM || desc->Format == DXGI_FORMAT_BC3_UNORM_SRGB ? 3
@@ -1620,7 +1676,7 @@ __declspec(dllexport) void OnFrame(IDXGISwapChain *swap_chain)
             runtime_log("600 frames drawn");
     }
 
-    if (g_avatar_count == 0 || !g_context || !check_game())
+    if (g_closing || g_avatar_count == 0 || !g_context || !check_game())
         return;
 
     QueryPerformanceCounter(&now);
@@ -1675,5 +1731,11 @@ __declspec(dllexport) void Init(void)
     load_morphs();
     load_swaps();
     runtime_log("Init done (build %s): %d avatar(s) with face data", VRD_BUILD_ID, g_avatar_count);
+    open_safe_log();
+    {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll)
+            g_dll_shutdown = (dll_shutdown_fn)(void *)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
+    }
     AddVectoredExceptionHandler(0, crash_handler);
 }
