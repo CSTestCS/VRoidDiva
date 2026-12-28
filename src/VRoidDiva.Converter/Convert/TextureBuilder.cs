@@ -149,6 +149,15 @@ public sealed class RgbaImage
         return result;
     }
 
+    /// <summary>A copy with every pixel fully opaque.</summary>
+    public RgbaImage Solid()
+    {
+        var result = new RgbaImage(Width, Height, (byte[])Pixels.Clone());
+        for (int i = 3; i < result.Pixels.Length; i += 4)
+            result.Pixels[i] = 255;
+        return result;
+    }
+
     /// <summary>A bilinear rescale to the given size (another picture made to fit a texture's size).</summary>
     public RgbaImage Resized(int width, int height)
     {

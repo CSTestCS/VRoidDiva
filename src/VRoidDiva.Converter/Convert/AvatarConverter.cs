@@ -1221,6 +1221,7 @@ public sealed class AvatarConverter
     private const int MaxCollisionsPerChain = 12;
     private const float SkirtMoveCancel = 0.5f;
     private int mCollisionCount;
+    private readonly List<float> mMaterialOpacities = new(); // per material, as mMaterialLooks
 
     /// <summary>
     /// The bone a collision is attached to. The game moves a collision with the matrix of the bone
@@ -1762,7 +1763,7 @@ public sealed class AvatarConverter
             summary.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                 $"{key}: {finished.ShaderName.ToLowerInvariant()} gloss {gloss:0.##} sharpness {look.Sharpness:0.##} brightness {look.Brightness:0.##}" +
                 $" {(finished.AlphaTexture || finished.AlphaMaterial ? "blend" : finished.PunchThrough ? "cutout" : "opaque")}" +
-                $"{(look.Transparency != "auto" ? " (set)" : "")}{(finished.AlphaMaterial ? $" opacity {finished.Diffuse.W:0.##}" : "")}"));
+                $"{(look.Transparency != "auto" ? " (set)" : "")}{(i < mMaterialOpacities.Count && mMaterialOpacities[i] < 1 ? $" opacity {mMaterialOpacities[i]:0.##}" : "")}"));
         }
 
         if (stockMaterials.Count > 0)
@@ -2099,6 +2100,7 @@ public sealed class AvatarConverter
         };
         // Opacity: the setting when the file gives one, otherwise the model's base colour alpha.
         float opacity = look.OpacitySet ? look.Opacity : Math.Clamp(source.BaseColor.W, 0, 1);
+        mMaterialOpacities.Add(opacity);
         if (opacity < 1 && alphaMode == AlphaMode.Mask)
             alphaMode = AlphaMode.Blend;
 
@@ -2118,7 +2120,10 @@ public sealed class AvatarConverter
 
         if (source.BaseColorImage >= 0)
         {
-            var tint = new Vector4(source.BaseColor.X, source.BaseColor.Y, source.BaseColor.Z, 1); // alpha: opacity below
+            // Opacity goes into the texture's alpha: the game's shaders take the texture's alpha but
+            // not the material's (a material alpha of 0.5 left the part solid but for the picture's
+            // own see-through edges).
+            var tint = new Vector4(source.BaseColor.X, source.BaseColor.Y, source.BaseColor.Z, opacity < 1 ? opacity : 1);
             // The cache key tells transparency apart too: an opaque setting drops the texture's alpha.
             var cacheTint = new Vector4(tint.X, tint.Y, tint.Z, alphaMode == AlphaMode.Opaque ? -1 - tint.W : tint.W);
             if (!cache.TryGetValue((source.BaseColorImage, cacheTint), out var texture))
@@ -2134,6 +2139,10 @@ public sealed class AvatarConverter
                     mLog($"texture {choice.Key}: {Path.GetFileName(choice.File)} could not be read ({e.Message}); the model's own is used");
                     decoded = RgbaImage.Decode(mModel.Document.GetImage(source.BaseColorImage).Data);
                 }
+                // "opaque" with an opacity: the picture's own alpha is dropped, the opacity kept.
+                bool solid = alphaMode == AlphaMode.Opaque && opacity < 1;
+                if (solid)
+                    decoded = decoded.Solid();
                 var image = decoded.Tinted(tint.X, tint.Y, tint.Z, tint.W);
                 string textureName = $"{mOptions.ObjectSetName}_TEX{cache.Count:D2}";
 
@@ -2148,6 +2157,8 @@ public sealed class AvatarConverter
                             var picture = RgbaImage.Decode(other.Data);
                             if (picture.Width != decoded.Width || picture.Height != decoded.Height)
                                 picture = picture.Resized(decoded.Width, decoded.Height);
+                            if (solid)
+                                picture = picture.Solid();
                             others.Add((other, picture.Tinted(tint.X, tint.Y, tint.Z, tint.W)));
                         }
                         catch (Exception e)
@@ -2157,7 +2168,7 @@ public sealed class AvatarConverter
                     }
                 }
 
-                bool alpha = alphaMode != AlphaMode.Opaque && (image.HasTransparency() || others.Any(x => x.Image.HasTransparency()));
+                bool alpha = (alphaMode != AlphaMode.Opaque || solid) && (image.HasTransparency() || others.Any(x => x.Image.HasTransparency()));
                 texture = TextureBuilder.Build(image, textureName, MurmurHash.Calculate(textureName), mOptions.MaxTextureSize, alpha);
                 textureSet.Textures.Add(texture);
                 cache[(source.BaseColorImage, cacheTint)] = texture;
@@ -2207,15 +2218,20 @@ public sealed class AvatarConverter
                 break;
         }
 
-        // Opacity below 1: the whole material is see-through.
+        // Opacity below 1: the whole material is see-through, blended. With a texture the opacity is
+        // in its alpha (above); without one, the material's alpha is all there is.
         if (opacity < 1)
         {
             material.AlphaMaterial = true;
+            material.AlphaTexture = source.BaseColorImage >= 0;
             material.PunchThrough = false;
             material.SrcBlendFactor = BlendFactor.SrcAlpha;
             material.DstBlendFactor = BlendFactor.InverseSrcAlpha;
-            var d = material.Diffuse;
-            material.Diffuse = new Vector4(d.X, d.Y, d.Z, d.W * opacity);
+            if (source.BaseColorImage < 0)
+            {
+                var d = material.Diffuse;
+                material.Diffuse = new Vector4(d.X, d.Y, d.Z, d.W * opacity);
+            }
         }
 
         material.SortMaterialTextures();

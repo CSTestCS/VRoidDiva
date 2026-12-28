@@ -115,8 +115,15 @@ public class TextureVariantTests
             Assert.All(textured, m =>
             {
                 Assert.True(m.AlphaMaterial, m.Name);
-                Assert.InRange(m.Diffuse.W, 0.49f, 0.51f);
                 Assert.False(m.PunchThrough);
+                // The game's shaders ignore the material's alpha: the opacity is in the texture's,
+                // and no pixel is more than half opaque (the opaque one included: its own alpha dropped).
+                Assert.Equal(1f, m.Diffuse.W);
+                var texture = result.ObjectSet.TextureSet.Textures.Single(t => t.Id == m.MaterialTextures[0].TextureId);
+                Assert.Equal(MikuMikuLibrary.Textures.TextureFormat.DXT5, texture.Format);
+                var data = texture[0].Data;
+                for (int block = 0; block < data.Length; block += 16)
+                    Assert.True(data[block] <= 130 && data[block + 1] <= 130, $"{m.Name}: alpha {data[block]}/{data[block + 1]}");
             });
         }
         finally
